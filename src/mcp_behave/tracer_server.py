@@ -417,13 +417,17 @@ class TracerServer:
         for _ in range(max_packets):
             try:
                 data, _ = self._server_sock.recvfrom(65536)
-                if not data:
-                    continue
-                self._handle_raw_data(data)
             except BlockingIOError:
                 return True
             except InterruptedError:
                 continue
+            except Exception as exc:
+                self.last_drain_error = exc
+                return False
+            if not data:
+                continue
+            try:
+                self._handle_raw_data(data)
             except Exception as exc:
                 self.last_drain_error = exc
                 return False
