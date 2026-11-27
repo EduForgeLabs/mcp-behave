@@ -566,6 +566,13 @@ def validate_args_against_schema(args: dict, root_schema: dict | None) -> tuple[
     def _check(val: Any, raw_spec: dict, path: str, depth: int = 0) -> str | None:
         if depth > _MAX_SCHEMA_DEPTH:
             return None
+        if isinstance(raw_spec, dict) and "$ref" not in raw_spec:
+            for bkey in ("anyOf", "oneOf"):
+                branches = raw_spec.get(bkey)
+                if isinstance(branches, list) and branches:
+                    if any(_check(val, b, path, depth + 1) is None for b in branches if isinstance(b, dict)):
+                        return None
+                    return f"{path}: does not match any {bkey} branch"
         spec = unwrap_schema(raw_spec, root_schema, _depth=depth)
         if not spec and isinstance(raw_spec, dict) and "$ref" in raw_spec:
             return f"{path}: unresolved or cyclic $ref {raw_spec['$ref']!r}"
@@ -1194,6 +1201,21 @@ def _seed_pool_from_cmd(server_cmd: list[str] | None, pool: dict[str, Any]):
                     ext_lst = pool["files_by_ext"].setdefault(ext, [])
                     if len(ext_lst) < _MAX_POOL_ENTRIES and real_file not in ext_lst:
                         ext_lst.append(real_file)
+            else:
+                # Non-existent path/repo target (e.g. unit tests or virtual repo name): seed without filesystem scan
+                keys_to_seed = (
+                    ["repo", "repository", "repo_path", "path", "dir", "directory"]
+                    if key == "repo"
+                    else ["path", "dir", "directory", "folder", "workspace", "repo_path", "repo"]
+                )
+                for k in keys_to_seed:
+                    lst = pool.setdefault(k, [])
+                    if len(lst) < _MAX_POOL_ENTRIES and val_clean not in lst:
+                        lst.append(val_clean)
+                file_lst = pool.setdefault("file", [])
+                test_file = f"{val_clean.rstrip('/')}/test.txt"
+                if len(file_lst) < _MAX_POOL_ENTRIES and test_file not in file_lst:
+                    file_lst.append(test_file)
 
 
 def _emit_trace_marker(trace_file: str | None, tag: str, val: str = ""):
