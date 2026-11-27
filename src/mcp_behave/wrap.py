@@ -831,16 +831,34 @@ async def run_proxy(
         return exit_code
     finally:
         if tracer_server is not None:
+            shutdown_gap_reason: Optional[str] = None
             if (
                 child_proc is not None
                 and child_proc.returncode is not None
                 and hasattr(tracer_server, "drain_once")
             ):
-                _close("tracer drain", tracer_server.drain_once)
+                try:
+                    drained_all = tracer_server.drain_once()
+                    if not drained_all:
+                        shutdown_gap_reason = "shutdown_drain_budget_exhausted"
+                    else:
+                        shutdown_gap_reason = "shutdown_unverified_empty_socket"
+                except Exception as exc:
+                    print(f"mcp-behave wrap: error closing tracer drain: {exc}", file=sys.stderr)
+                    shutdown_gap_reason = "shutdown_drain_failed"
+            else:
+                shutdown_gap_reason = "shutdown_drain_skipped"
             # Stop reading before close so a sender cannot prolong close by refilling the socket.
             tracer_server._stopped = True
             _close("tracer", tracer_server.close)
             _incomplete("tracer telemetry", "possible loss of unread datagrams at shutdown")
+            if attribution_engine is not None and shutdown_gap_reason is not None:
+                attribution_engine.record_telemetry_loss(
+                    dropped_records=None,
+                    source="tracer_shutdown",
+                    reason=shutdown_gap_reason,
+                    emit_key="shutdown_telemetry_incomplete",
+                )
             if os.path.lexists(tracer_server.sock_path):
                 _incomplete("tracer", "socket path still exists")
         if monitor is not None:
