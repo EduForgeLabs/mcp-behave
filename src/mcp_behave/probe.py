@@ -1173,14 +1173,19 @@ def _seed_pool_from_cmd(server_cmd: list[str] | None, pool: dict[str, Any]):
             if is_dir:
                 real_dir = os.path.realpath(val_clean)
                 keys_to_seed = (
-                    ["repo", "repository", "repo_path", "dir", "directory"]
+                    ["repo", "repository", "repo_path", "path", "dir", "directory"]
                     if key == "repo"
-                    else ["dir", "directory", "folder", "workspace", "repo_path", "repo"]
+                    else ["path", "dir", "directory", "folder", "workspace", "repo_path", "repo"]
                 )
                 for k in keys_to_seed:
                     lst = pool.setdefault(k, [])
-                    if len(lst) < _MAX_POOL_ENTRIES and real_dir not in lst:
-                        lst.append(real_dir)
+                    target_val = real_dir if k in ("dir", "directory") else val_clean
+                    if len(lst) < _MAX_POOL_ENTRIES and target_val not in lst:
+                        lst.append(target_val)
+                file_lst = pool.setdefault("file", [])
+                test_file = f"{val_clean.rstrip('/')}/test.txt"
+                if len(file_lst) < _MAX_POOL_ENTRIES and test_file not in file_lst:
+                    file_lst.append(test_file)
                 # Bounded non-recursive scan of authorized directory only, rejecting symlink escapes
                 try:
                     for entry in sorted(os.listdir(real_dir))[:_MAX_POOL_ENTRIES]:
