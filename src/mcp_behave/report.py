@@ -626,7 +626,7 @@ def compute_audit_confidence(manifest: dict, profile: dict | None = None) -> dic
     else:
         score = "LOW"
 
-    return {
+    res_dict = {
         "score": score,
         "tools_declared": num_declared,
         "tools_exercised": exercised_unique,
@@ -647,6 +647,31 @@ def compute_audit_confidence(manifest: dict, profile: dict | None = None) -> dic
         "tracer_description": tracer_desc,
         "caveats": caveats,
     }
+    p_stats = stats.get("profile")
+    if isinstance(p_stats, dict):
+        p_exec_count = len(p_stats.get("executed_tools") or [])
+        p_exec_pct = 100.0 if num_declared == 0 else round((p_exec_count / num_declared) * 100.0, 1)
+        res_dict["probe_profile"] = {
+            "profile_name": p_stats.get("profile_name"),
+            "tools_discovered": num_declared,
+            "tools_attempted": len(p_stats.get("tools_attempted") or []),
+            "tools_auto_executed": tools_executed_count,
+            "tools_auto_exec_pct": round(tools_exec_pct, 1),
+            "tools_profile_executed": p_exec_count,
+            "tools_profile_exec_pct": p_exec_pct,
+            "profile_executed_names": p_stats.get("executed_tools") or [],
+            "schema_validation_failures": p_stats.get("validation_rejected", 0),
+            "runtime_errors": p_stats.get("runtime_errors", 0),
+            "setup_total": p_stats.get("setup_total", 0),
+            "setup_ok": p_stats.get("setup_ok", 0),
+            "setup_failed": p_stats.get("setup_failed", 0),
+            "negative_cases_total": p_stats.get("negative_cases_total", 0),
+            "negative_cases_passed": p_stats.get("negative_cases_passed", 0),
+            "negative_cases_failed": p_stats.get("negative_cases_failed", 0),
+            "unsupported_tools": p_stats.get("unsupported_tools") or [],
+            "telemetry_limitations": caveats,
+        }
+    return res_dict
 
 
 def report(out_dir, *, resolve_dns: bool = True, show_scorecard: bool = False, config: dict | None = None) -> list:
@@ -668,6 +693,15 @@ def report(out_dir, *, resolve_dns: bool = True, show_scorecard: bool = False, c
     if confidence.get('calls_tool_error', 0) > 0:
         exec_str += f", {confidence['calls_tool_error']} runtime error(s)"
     print(f"  • Tool Execution: {exec_str}")
+    if confidence.get("probe_profile"):
+        pp = confidence["probe_profile"]
+        print(
+            f"  • Probe Profile:  {pp['profile_name']} — "
+            f"{pp['tools_profile_executed']}/{pp['tools_discovered']} assisted ({pp['tools_profile_exec_pct']}%), "
+            f"auto={pp['tools_auto_executed']}/{pp['tools_discovered']} ({pp['tools_auto_exec_pct']}%), "
+            f"setup={pp['setup_ok']}/{pp['setup_total']}, "
+            f"negative={pp['negative_cases_passed']}/{pp['negative_cases_total']}"
+        )
     print(f"  • Probing Depth:  {confidence['probe_rounds']} round(s)")
     print(f"  • Tracer Backend: {confidence['tracer_description']} [{confidence['tracer_fidelity']}]")
     if confidence["caveats"]:

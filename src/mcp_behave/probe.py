@@ -1206,9 +1206,267 @@ def _emit_trace_marker(trace_file: str | None, tag: str, val: str = ""):
         pass
 
 
+_PROFILE_ALLOWED_TOP_KEYS = {
+    "profile_version",
+    "name",
+    "allow_mutations",
+    "authorized_dirs",
+    "limits",
+    "setup",
+    "tools",
+    "negative_cases",
+}
+_PROFILE_FORBIDDEN_KEYS = {"script", "command", "shell", "exec", "eval", "python", "bash"}
+_PROFILE_CONFIRM_TOKENS = {"confirm", "force", "apply", "execute", "delete_data", "destructive", "yes", "commit"}
+
+
+def load_and_validate_probe_profile(profile_path: str) -> dict:
+    """Load and strictly validate a declarative JSON probe profile before server launch."""
+    try:
+        with open(profile_path, "r", encoding="utf-8") as f:
+            raw = f.read(2 * 1024 * 1024 + 1)
+    except OSError as exc:
+        raise ValueError(f"Cannot read probe profile '{profile_path}': {exc}") from exc
+    if len(raw) > 2 * 1024 * 1024:
+        raise ValueError("Probe profile exceeds 2 MiB maximum size.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in probe profile '{profile_path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Probe profile must be a JSON object.")
+
+    unknown = set(data.keys()) - _PROFILE_ALLOWED_TOP_KEYS
+    if unknown:
+        raise ValueError(f"Unsupported field(s) in probe profile: {sorted(unknown)}")
+    if data.get("profile_version") != "1.0":
+        raise ValueError("Probe profile 'profile_version' must be '1.0'.")
+
+    def _check_no_scripts_or_confirm_overrides(obj: Any, path: str = "$") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in _PROFILE_FORBIDDEN_KEYS and path != "$":
+                    raise ValueError(f"Forbidden script/execution field {k!r} at {path}")
+                if isinstance(v, bool) and v is True:
+                    k_toks = set(re.split(r"[_.\-]", kl))
+                    if (k_toks & _PROFILE_CONFIRM_TOKENS) or any(c in kl for c in ("confirm", "delete_data", "destructive")):
+                        raise ValueError(f"Unsafe confirmation override '{k}=true' at {path}")
+                _check_no_scripts_or_confirm_overrides(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _check_no_scripts_or_confirm_overrides(item, f"{path}[{idx}]")
+
+    _check_no_scripts_or_confirm_overrides(data)
+
+    allow_mutations = data.get("allow_mutations", False)
+    if not isinstance(allow_mutations, bool):
+        raise ValueError("'allow_mutations' must be a boolean.")
+
+    auth_dirs = data.get("authorized_dirs") or []
+    if not isinstance(auth_dirs, list) or not all(isinstance(d, str) and d for d in auth_dirs):
+        raise ValueError("'authorized_dirs' must be a list of non-empty strings.")
+    for d in auth_dirs:
+        if "\x00" in d or ".." in re.split(r"[/\\]", d):
+            raise ValueError(f"Unsafe authorized_dirs entry: {d!r}")
+
+    limits = data.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise ValueError("'limits' must be an object.")
+    max_setup = min(32, max(0, int(limits.get("max_setup_calls", 16))))
+    max_calls = min(256, max(1, int(limits.get("max_profile_calls", 128))))
+    max_payload_bytes = min(1024 * 1024, max(256, int(limits.get("max_payload_bytes", 262144))))
+    max_duration_s = min(300.0, max(1.0, float(limits.get("max_duration_s", 120.0))))
+
+    setup = data.get("setup") or []
+    if not isinstance(setup, list):
+        raise ValueError("'setup' must be a list.")
+    if len(setup) > max_setup:
+        raise ValueError(f"Profile 'setup' length ({len(setup)}) exceeds max_setup_calls ({max_setup}).")
+    if setup and not allow_mutations:
+        raise ValueError("Profile contains 'setup' calls but 'allow_mutations' is not true.")
+    for idx, step in enumerate(setup):
+        if not isinstance(step, dict) or not isinstance(step.get("tool"), str) or not isinstance(step.get("arguments", {}), dict):
+            raise ValueError(f"Invalid setup entry at index {idx}.")
+        if len(json.dumps(step.get("arguments", {})).encode("utf-8")) > max_payload_bytes:
+            raise ValueError(f"Setup entry {idx} exceeds max_payload_bytes ({max_payload_bytes}).")
+
+    tools_cfg = data.get("tools") or {}
+    if not isinstance(tools_cfg, dict):
+        raise ValueError("'tools' must be an object mapping tool names to argument variants.")
+    total_tool_calls = 0
+    for tname, variants in tools_cfg.items():
+        if not isinstance(variants, list) or not variants:
+            raise ValueError(f"Tool '{tname}' in profile must map to a non-empty list of variants.")
+        for idx, var in enumerate(variants):
+            if not isinstance(var, dict) or not isinstance(var.get("arguments", {}), dict):
+                raise ValueError(f"Invalid variant {idx} for tool '{tname}'.")
+            if len(json.dumps(var.get("arguments", {})).encode("utf-8")) > max_payload_bytes:
+                raise ValueError(f"Variant {idx} for tool '{tname}' exceeds max_payload_bytes.")
+            total_tool_calls += 1
+
+    neg_cases = data.get("negative_cases") or []
+    if not isinstance(neg_cases, list):
+        raise ValueError("'negative_cases' must be a list.")
+    for idx, nc in enumerate(neg_cases):
+        if not isinstance(nc, dict) or not isinstance(nc.get("tool"), str) or not isinstance(nc.get("arguments", {}), dict):
+            raise ValueError(f"Invalid negative_cases entry at index {idx}.")
+        total_tool_calls += 1
+
+    if total_tool_calls > max_calls:
+        raise ValueError(f"Profile total calls ({total_tool_calls}) exceeds max_profile_calls ({max_calls}).")
+
+    normalized = dict(data)
+    normalized["allow_mutations"] = allow_mutations
+    normalized["authorized_dirs"] = auth_dirs
+    normalized["limits"] = {
+        "max_setup_calls": max_setup,
+        "max_profile_calls": max_calls,
+        "max_payload_bytes": max_payload_bytes,
+        "max_duration_s": max_duration_s,
+    }
+    normalized["setup"] = setup
+    normalized["tools"] = tools_cfg
+    normalized["negative_cases"] = neg_cases
+    return normalized
+
+
+async def _execute_probe_profile(
+    session: ClientSession,
+    profile: dict,
+    tools_meta: list[dict],
+    call_timeout: float,
+    trace_file: str | None,
+    stats: dict,
+    tool_outputs: dict,
+    tool_history: dict,
+    eval_tool_call_fn,
+    is_ro_fn,
+) -> dict:
+    """Execute an operator-supplied probe profile inside the monitored session."""
+    import time as _time
+    t_start = _time.monotonic()
+    max_duration_s = profile["limits"]["max_duration_s"]
+    tool_map = {t["name"]: t for t in tools_meta}
+    allow_mutations = bool(profile.get("allow_mutations", False))
+
+    pstats: dict[str, Any] = {
+        "profile_name": profile.get("name") or "unnamed",
+        "profile_version": profile.get("profile_version", "1.0"),
+        "tools_discovered": len(tools_meta),
+        "tools_attempted": [],
+        "executed_tools": [],
+        "setup_total": 0,
+        "setup_ok": 0,
+        "setup_failed": 0,
+        "negative_cases_total": 0,
+        "negative_cases_passed": 0,
+        "negative_cases_failed": 0,
+        "validation_rejected": 0,
+        "runtime_errors": 0,
+        "unsupported_tools": [],
+    }
+    attempted_set: set[str] = set()
+    executed_set: set[str] = set()
+    unsupported_set: set[str] = set()
+
+    # 1. Bounded ordered setup calls (inside monitored boundary; never counted as positive coverage)
+    for step in profile.get("setup") or []:
+        if (_time.monotonic() - t_start) > max_duration_s:
+            break
+        tname = step["tool"]
+        sargs = step.get("arguments") or {}
+        pstats["setup_total"] += 1
+        tmeta = tool_map.get(tname)
+        if not tmeta:
+            pstats["setup_failed"] += 1
+            unsupported_set.add(tname)
+            continue
+        ok_schema, verr = validate_args_against_schema(sargs, tmeta.get("inputSchema"))
+        if not ok_schema:
+            pstats["setup_failed"] += 1
+            pstats["validation_rejected"] += 1
+            print(f"[probe-profile] setup '{tname}' rejected by local schema check: {verr}", file=sys.stderr)
+            continue
+        _emit_trace_marker(trace_file, "CALL_START", tname)
+        ok, res = await _call_with_timeout(session.call_tool(tname, sargs), f"profile setup {tname}", call_timeout)
+        _emit_trace_marker(trace_file, "CALL_END", tname)
+        is_err = (not ok) or (res is None) or bool(getattr(res, "isError", False))
+        if is_err:
+            pstats["setup_failed"] += 1
+        else:
+            pstats["setup_ok"] += 1
+
+    # 2. Explicit positive tool variants
+    for tname, variants in (profile.get("tools") or {}).items():
+        if (_time.monotonic() - t_start) > max_duration_s:
+            break
+        tmeta = tool_map.get(tname)
+        if not tmeta:
+            unsupported_set.add(tname)
+            continue
+        if not allow_mutations and not is_ro_fn(tmeta):
+            pstats["validation_rejected"] += 1
+            print(f"[probe-profile] skipping mutating tool '{tname}' (allow_mutations=false)", file=sys.stderr)
+            continue
+        for var in variants:
+            if (_time.monotonic() - t_start) > max_duration_s:
+                break
+            vargs = var.get("arguments") or {}
+            ok_schema, verr = validate_args_against_schema(vargs, tmeta.get("inputSchema"))
+            if not ok_schema:
+                pstats["validation_rejected"] += 1
+                print(f"[probe-profile] '{tname}' variant rejected by local schema check: {verr}", file=sys.stderr)
+                continue
+            attempted_set.add(tname)
+            stats["tools"]["called"] += 1
+            _emit_trace_marker(trace_file, "CALL_START", tname)
+            ok, res = await _call_with_timeout(session.call_tool(tname, vargs), f"profile tool {tname}", call_timeout)
+            _emit_trace_marker(trace_file, "CALL_END", tname)
+            exec_ok, text = eval_tool_call_fn(ok, res, "")
+            if text:
+                tool_outputs[tname] = text
+                tool_history.setdefault(tname, []).append({"args": vargs, "output": text, "round": "profile", "executed_ok": exec_ok})
+            if exec_ok:
+                executed_set.add(tname)
+            else:
+                low = (text or "").lower()
+                if any(p in low for p in ("invalid arguments for ", "validation error for ", "rejected arguments:", "missing required argument")):
+                    pstats["validation_rejected"] += 1
+                else:
+                    pstats["runtime_errors"] += 1
+
+    # 3. Expected negative cases (never counted as positive tool execution)
+    for nc in profile.get("negative_cases") or []:
+        if (_time.monotonic() - t_start) > max_duration_s:
+            break
+        tname = nc["tool"]
+        nargs = nc.get("arguments") or {}
+        pstats["negative_cases_total"] += 1
+        tmeta = tool_map.get(tname)
+        if not tmeta:
+            pstats["negative_cases_failed"] += 1
+            unsupported_set.add(tname)
+            continue
+        _emit_trace_marker(trace_file, "CALL_START", tname)
+        ok, res = await _call_with_timeout(session.call_tool(tname, nargs), f"profile negative {tname}", call_timeout)
+        _emit_trace_marker(trace_file, "CALL_END", tname)
+        is_err = (not ok) or (res is None) or bool(getattr(res, "isError", False))
+        if is_err:
+            pstats["negative_cases_passed"] += 1
+        else:
+            pstats["negative_cases_failed"] += 1
+
+    pstats["tools_attempted"] = sorted(attempted_set)
+    pstats["executed_tools"] = sorted(executed_set)
+    pstats["unsupported_tools"] = sorted(unsupported_set)
+    return pstats
+
+
 async def _exercise(session: ClientSession, call_timeout: float, fuzz: bool = False,
                     trace_file: str | None = None, rounds: int = 1,
-                    server_cmd: list[str] | None = None):
+                    server_cmd: list[str] | None = None,
+                    probe_profile: dict | None = None):
     """Shared logic: discover + exercise tools, resources, prompts on a live session."""
     stats = {
         "tools": {
@@ -1368,6 +1626,20 @@ async def _exercise(session: ClientSession, call_timeout: float, fuzz: bool = Fa
     stats["tools"]["tools_executed_count"] = len(executed_tools)
     stats["tools"]["tools_executed_names"] = sorted(list(executed_tools))
 
+    if probe_profile is not None:
+        stats["profile"] = await _execute_probe_profile(
+            session,
+            probe_profile,
+            tools_meta,
+            call_timeout,
+            trace_file,
+            stats,
+            tool_outputs,
+            tool_history,
+            _eval_tool_call,
+            _is_tool_read_only,
+        )
+
     print(f"[probe] discovered {len(resources_meta)} resource(s)", file=sys.stderr)
     for r in resources_meta:
         print(f"[probe] reading resource {r['uri']}", file=sys.stderr)
@@ -1456,7 +1728,7 @@ async def run(server_cmd: list[str], call_timeout: float = DEFAULT_CALL_TIMEOUT,
               tracer: str | None = None, out_dir: str | None = None,
               fuzz: bool = False, rounds: int = 1, unsafe_host: bool = False,
               sandbox: str | None = None, sandbox_image: str | None = None,
-              sandbox_network: str = "none"):
+              sandbox_network: str = "none", probe_profile: dict | None = None):
     """Stdio transport: wrap the server in the platform's syscall tracer
     (an injected dylib on macOS, LD_PRELOAD or strace on Linux) or container sandbox
     (Docker/Podman) and connect via stdio.
@@ -1521,7 +1793,7 @@ async def run(server_cmd: list[str], call_timeout: float = DEFAULT_CALL_TIMEOUT,
             async with ClientSession(read, write) as session:
                 tools_meta, resources_meta, prompts_meta, stats, tool_outputs, tool_history = await _exercise(
                     session, call_timeout, fuzz=fuzz, trace_file=target_trace_file, rounds=rounds,
-                    server_cmd=server_cmd)
+                    server_cmd=server_cmd, probe_profile=probe_profile)
 
         stats["rounds"] = rounds
         stats["tracer"] = tracer_name or ("stdio" if syscalls_available else "none")

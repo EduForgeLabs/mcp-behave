@@ -241,6 +241,14 @@ Native interposers observe selected dynamically linked libc calls. Direct syscal
 uvx mcp-behave --probe-rounds 3 --fuzz python -m my_mcp_server
 ```
 
+For schema-complex or stateful servers where generic probing cannot synthesize valid domain inputs (such as `.xlsx` workbooks or SQL queries), supply an operator-authored declarative JSON profile:
+
+```bash
+mcp-behave audit --probe-profile profile.json --sandbox docker -- python -m my_mcp_server
+```
+
+Profiles (`profile_version: "1.0"`) specify `authorized_dirs`, bounded `setup` calls, explicit `tools` argument variants, and `negative_cases`. Automatic and profile-assisted coverage are reported separately in `audit_confidence`. Mutating profiles (`"allow_mutations": true`) require `--sandbox` or explicit `--allow-mutating-profile` inside an already isolated disposable container/VM (CLI flags and directory containment checks alone do not provide OS isolation).
+
 Clean reports, trace and sandbox statuses, redaction, and baselines provide evidence bounded by the configuration and observations. Review baseline changes before approving them. In `wrap`, PID-only tracer tracking is best-effort (`best_effort_pid_only`), parser gaps or queue drops degrade attribution to `correlated` until a trusted lifecycle resync, SQLite row caps bound logical row counts rather than physical disk size without `VACUUM`, bounded-retention runs leave full-run completeness `UNVERIFIED`, Linux validation was executed in ARM64 containers, and post-shutdown orphan checks are point-in-time `ps` snapshots.
 
 ## Evaluation
