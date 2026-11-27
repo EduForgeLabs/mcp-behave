@@ -256,12 +256,21 @@ class AttributionEngine:
             self.on_event_fn(gap_evt)
 
     def on_protocol_resync(self, *, trusted_boundary: bool = False) -> bool:
-        """Clear session uncertainty only at a demonstrably trustworthy lifecycle boundary with no active calls."""
+        """Clear protocol/eviction uncertainty at a trusted boundary; never clears native telemetry loss."""
         with self._lock:
             if not trusted_boundary or self._active_calls:
                 return False
+            had_recoverable_gap = (
+                self._unparseable_gap_active
+                or self._eviction_uncertainty_active
+                or self._evicted_read_only_ever
+                or self._evicted_closed_world_ever
+                or self._evicted_policy_overflow
+                or bool(self._evicted_read_only_tools)
+                or bool(self._evicted_closed_world_tools)
+                or self._last_eviction_ts is not None
+            )
             self._unparseable_gap_active = False
-            self._telemetry_gap_active = False
             self._eviction_uncertainty_active = False
             self._evicted_read_only_ever = False
             self._evicted_closed_world_ever = False
@@ -269,7 +278,7 @@ class AttributionEngine:
             self._evicted_read_only_tools.clear()
             self._evicted_closed_world_tools.clear()
             self._last_eviction_ts = None
-            return True
+            return had_recoverable_gap and not self._telemetry_gap_active
 
     def _should_emit_gap_locked(self, reason: str, now: float) -> bool:
         """Rate-limit attribution_incomplete notifications per reason to prevent telemetry amplification."""

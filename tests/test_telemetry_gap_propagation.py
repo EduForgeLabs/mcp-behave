@@ -163,7 +163,7 @@ def test_multiple_consecutive_losses_rate_limited_emission_exact_counters():
 
 
 def test_existing_uncertainty_and_trusted_boundary_behavior():
-    """9, 13. Existing queue-drop/eviction uncertainty remains intact; resync requires trusted_boundary=True with 0 active calls."""
+    """9, 13. Protocol resync cannot recover lost native telemetry; uncertainty persists across trusted_boundary=True."""
     eng = AttributionEngine(server_id="srv")
     eng.record_queue_drop("stdout", dropped_bytes=64, now=1000.0)
     eng.attribute_os_event(_make_drop_event(dropped_records=2, ts=1000.1))
@@ -178,17 +178,17 @@ def test_existing_uncertainty_and_trusted_boundary_behavior():
     assert ev1.evidence_tier == EVIDENCE_TIER_CORRELATED
     assert ev1.payload.get("attribution_incomplete") is True
 
-    # Trusted boundary with 0 active calls clears active gap flags while preserving session counters
-    assert eng.on_protocol_resync(trusted_boundary=True) is True
+    # Even trusted_boundary=True with 0 active calls cannot recover lost native OS telemetry
+    assert eng.on_protocol_resync(trusted_boundary=True) is False
     health = eng.get_attribution_health()
     assert health["incomplete_attribution"] is True
     assert health["telemetry_drop_events"] == 1
     assert health["dropped_telemetry_records"] == 2
-    assert health["telemetry_gap_active"] is False
+    assert health["telemetry_gap_active"] is True
 
     ev2, _ = eng.attribute_os_event(BehavioralEvent(event=EVENT_FILE_OPEN, kind=EVENT_FILE_OPEN, target="/tmp/b", timestamp=1000.5))
-    assert ev2.evidence_tier == EVIDENCE_TIER_OBSERVED
-    assert "attribution_incomplete" not in ev2.payload
+    assert ev2.evidence_tier == EVIDENCE_TIER_CORRELATED
+    assert ev2.payload.get("attribution_incomplete") is True
 
 
 def test_zero_length_datagram_and_loss_marker_via_tracer_server():
