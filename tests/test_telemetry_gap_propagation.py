@@ -1,11 +1,13 @@
 """Focused regression tests for native telemetry loss propagation and shutdown gap persistence."""
 
 import asyncio
+import errno
 import json
 import socket
 import sqlite3
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -204,7 +206,7 @@ def test_zero_length_datagram_and_loss_marker_via_tracer_server():
             attr, _ = eng.attribute_os_event(evt)
             seen.append(attr)
 
-        ts = TracerServer(session_id="s1", on_event_fn=on_os_event, loop=loop)
+        ts = TracerServer(session_id=f"s-{uuid.uuid4().hex[:8]}", on_event_fn=on_os_event, loop=loop)
         env = ts.start()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
@@ -365,9 +367,26 @@ while True:
     if mode == "budget_exhausted":
         monkeypatch.setattr(TracerServer, "drain_once", lambda self, max_packets=256: False)
     elif mode == "drain_failed":
-        def _boom(self, max_packets=256):
-            raise OSError("simulated recv failure")
-        monkeypatch.setattr(TracerServer, "drain_once", _boom)
+        # Exercise real TracerServer.drain_once() encountering a recvfrom() OSError
+        class _BrokenSock:
+            def recvfrom(self, _n):
+                raise OSError(errno.EIO, "simulated recv failure")
+            def close(self):
+                pass
+            def fileno(self):
+                return -1
+
+        orig_start = TracerServer.start
+        def _failing_start(self):
+            env = orig_start(self)
+            try:
+                self.loop.remove_reader(self._server_sock.fileno())
+                self._server_sock.close()
+            except Exception:
+                pass
+            self._server_sock = _BrokenSock()
+            return env
+        monkeypatch.setattr(TracerServer, "start", _failing_start)
     elif mode == "empty_socket":
         monkeypatch.setattr(TracerServer, "drain_once", lambda self, max_packets=256: True)
     elif mode == "drain_skipped":
@@ -417,6 +436,7 @@ while True:
                 if g["payload"]["reason"] == expected_reason:
                     assert "dropped_records" not in g["payload"]
                     assert g["payload"]["incomplete_attribution"] is True
+                    assert g["payload"]["telemetry_drop_events"] == 0
 
             conn = sqlite3.connect(str(state_dir / "telemetry.db"))
             try:

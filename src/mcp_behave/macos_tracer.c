@@ -119,9 +119,11 @@ __attribute__((destructor))
 static void mcpbehave_fini(void) {
     if (g_dropped_records > 0 && g_trace_fd >= 0) {
         char drop_msg[128];
-        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", g_dropped_records);
+        unsigned long pending = g_dropped_records;
+        g_dropped_records = 0;
+        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", pending);
         if (dn > 0) {
-            emit(drop_msg, (size_t)dn);
+            send(g_trace_fd, drop_msg, (size_t)dn, MSG_DONTWAIT);
         }
     }
 }

@@ -60,6 +60,7 @@ class TracerServer:
 
         self._server_sock: Optional[socket.socket] = None
         self._child_env: Dict[str, str] = {}
+        self.last_drain_error: Optional[Exception] = None
 
     def start(self) -> Dict[str, str]:
         """Bind the UNIX domain datagram socket and register non-blocking reader."""
@@ -410,6 +411,7 @@ class TracerServer:
         Returns True when the socket receive queue is drained (BlockingIOError),
         or False if max_packets was reached or an error/stopped state occurred.
         """
+        self.last_drain_error = None
         if self._stopped or not self._server_sock:
             return False
         for _ in range(max_packets):
@@ -422,7 +424,8 @@ class TracerServer:
                 return True
             except InterruptedError:
                 continue
-            except Exception:
+            except Exception as exc:
+                self.last_drain_error = exc
                 return False
         return False
 

@@ -495,7 +495,10 @@ async def run_proxy(
             def on_attribution_gap(gap_evt: BehavioralEvent) -> None:
                 gap_evt.session_id = session_id
                 bus.publish_sync(gap_evt)
-                telemetry.record(gap_evt)
+                if (gap_evt.payload or {}).get("source") == "tracer_shutdown" and hasattr(telemetry, "record_critical"):
+                    telemetry.record_critical(gap_evt, timeout=0.5)
+                else:
+                    telemetry.record(gap_evt)
 
             # Attribution Engine (Milestone 4)
             attribution_engine = AttributionEngine(
@@ -839,7 +842,9 @@ async def run_proxy(
             ):
                 try:
                     drained_all = tracer_server.drain_once()
-                    if not drained_all:
+                    if getattr(tracer_server, "last_drain_error", None) is not None:
+                        shutdown_gap_reason = "shutdown_drain_failed"
+                    elif not drained_all:
                         shutdown_gap_reason = "shutdown_drain_budget_exhausted"
                     else:
                         shutdown_gap_reason = "shutdown_unverified_empty_socket"

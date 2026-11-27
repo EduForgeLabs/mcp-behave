@@ -314,6 +314,23 @@ class TelemetryStore:
                 self._total_queue_drops += 1
             return False
 
+    def record_critical(self, event: BehavioralEvent, timeout: float = 0.5) -> bool:
+        """Enqueue a critical lifecycle/shutdown diagnostic with a bounded wait if the queue is full."""
+        if not event.session_id:
+            event.session_id = self.session_id
+        if not event.server_id:
+            event.server_id = self.server_id
+        if event.timestamp is None:
+            event.timestamp = time.time()
+        try:
+            self._queue.put(event, timeout=max(0.05, timeout))
+            return True
+        except queue.Full:
+            with self._lock:
+                self._dropped_count += 1
+                self._total_queue_drops += 1
+            return False
+
     def get_dropped_count(self) -> int:
         """Return the number of events dropped due to queue overflow."""
         with self._lock:

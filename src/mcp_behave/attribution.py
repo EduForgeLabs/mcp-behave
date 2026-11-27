@@ -202,8 +202,9 @@ class AttributionEngine:
         emit_key: str,
     ) -> Optional[BehavioralEvent]:
         """Record native telemetry loss and return a rate-limited attribution_gap event (caller holds _lock)."""
-        self.telemetry_drop_events += 1
-        if isinstance(dropped_records, int) and not isinstance(dropped_records, bool) and dropped_records >= 0:
+        has_known_count = isinstance(dropped_records, int) and not isinstance(dropped_records, bool) and dropped_records >= 0
+        if has_known_count:
+            self.telemetry_drop_events += 1
             self.dropped_telemetry_records += dropped_records
         self._telemetry_gap_active = True
         self.incomplete_attribution = True
@@ -214,7 +215,7 @@ class AttributionEngine:
             "telemetry_drop_events": self.telemetry_drop_events,
             "cumulative_dropped_records": self.dropped_telemetry_records,
         }
-        if isinstance(dropped_records, int) and not isinstance(dropped_records, bool) and dropped_records >= 0:
+        if has_known_count:
             extra["dropped_records"] = dropped_records
             msg = (
                 f"Native telemetry loss detected ({dropped_records} record(s), "
@@ -240,7 +241,7 @@ class AttributionEngine:
         reason: str = "buffer_backpressure",
         now: Optional[float] = None,
         emit_key: str = "telemetry_drop",
-    ) -> None:
+    ) -> Optional[BehavioralEvent]:
         """Mark attribution incomplete when native OS telemetry records are dropped or unverified."""
         ts = now if now is not None else time.time()
         gap_evt: Optional[BehavioralEvent] = None
@@ -254,6 +255,7 @@ class AttributionEngine:
             )
         if gap_evt and self.on_event_fn:
             self.on_event_fn(gap_evt)
+        return gap_evt
 
     def on_protocol_resync(self, *, trusted_boundary: bool = False) -> bool:
         """Clear protocol/eviction uncertainty at a trusted boundary; never clears native telemetry loss."""
