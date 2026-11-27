@@ -3,7 +3,7 @@ prompts) with synthesized inputs, and record both the server's self-declared
 manifest and the raw syscall trace of what it actually did.
 
 No judgements here -- that's report.py."""
-import asyncio, hashlib, json, os, platform, re, shutil, signal, sys, tempfile
+import asyncio, hashlib, json, os, pathlib, platform, re, shutil, signal, sys, tempfile
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, Optional, Tuple
 from mcp import ClientSession, StdioServerParameters
@@ -440,14 +440,104 @@ def _tracer_setup(server_cmd: list[str], trace_file: str,
     return server_cmd, "", {}
 
 
-def unwrap_schema(spec: dict | None) -> dict:
-    """Unwrap anyOf / oneOf / allOf schemas (e.g. FastMCP / Pydantic v2 Optional types).
-    Selects the first non-null branch and merges its properties with outer spec.
-    """
-    if not isinstance(spec, dict):
+_MAX_SCHEMA_DEPTH = 6
+_MAX_ARRAY_ITEMS_SYNTH = 4
+_MAX_STRING_LEN_SYNTH = 256
+_MAX_POOL_ENTRIES = 64
+_EXT_HINT_RE = re.compile(r"\.([a-zA-Z0-9]{2,5})\b")
+_FILENAME_EXT_RE = re.compile(r"^[^/\\\s]+\.([a-zA-Z0-9]{2,5})$")
+_A1_RANGE_RE = re.compile(r"\b[A-Z]{1,3}[1-9][0-9]*(?::[A-Z]{1,3}[1-9][0-9]*)?\b")
+
+
+def _resolve_local_ref(ref: str, root_schema: dict | None) -> dict:
+    """Resolve only local JSON Pointer references (#/...); never fetch external URIs."""
+    if not isinstance(ref, str) or not ref.startswith("#/") or not isinstance(root_schema, dict):
         return {}
+    node: Any = root_schema
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return {}
+    return node if isinstance(node, dict) else {}
+
+
+def _is_safe_contained_path(candidate: str, allowed_dirs: list[str]) -> bool:
+    """Return True if candidate resolves cleanly inside at least one authorized directory."""
+    if not candidate or "\x00" in candidate:
+        return False
+    norm_cand = os.path.normpath(candidate)
+    if ".." in norm_cand.split(os.sep):
+        return False
+    try:
+        real_cand = os.path.realpath(candidate)
+    except OSError:
+        return False
+    for d in allowed_dirs:
+        try:
+            real_dir = os.path.realpath(d)
+            if os.path.commonpath([real_cand, real_dir]) == real_dir:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def unwrap_schema(
+    spec: dict | None,
+    root_schema: dict | None = None,
+    *,
+    _visited: set[str] | None = None,
+    _depth: int = 0,
+) -> dict:
+    """Unwrap local $ref, allOf, anyOf, and oneOf schemas with bounded depth and cycle detection."""
+    if not isinstance(spec, dict) or _depth > _MAX_SCHEMA_DEPTH:
+        return {}
+    root = root_schema if isinstance(root_schema, dict) else spec
+    visited = set(_visited or set())
     unwrapped = dict(spec)
-    for branch_key in ("anyOf", "oneOf", "allOf"):
+
+    if "$ref" in unwrapped:
+        ref = unwrapped["$ref"]
+        if not isinstance(ref, str) or ref in visited:
+            return {}
+        visited.add(ref)
+        target = _resolve_local_ref(ref, root)
+        if not target:
+            return {}
+        resolved = unwrap_schema(target, root, _visited=visited, _depth=_depth + 1)
+        merged = dict(resolved)
+        for k, v in unwrapped.items():
+            if k != "$ref" and v is not None:
+                merged[k] = v
+        unwrapped = merged
+
+    if isinstance(unwrapped.get("allOf"), list) and unwrapped["allOf"]:
+        merged_all: dict[str, Any] = {}
+        req_acc: list[str] = list(unwrapped.get("required") or [])
+        props_acc: dict[str, Any] = dict(unwrapped.get("properties") or {})
+        for branch in unwrapped["allOf"]:
+            b_unwrapped = unwrap_schema(branch, root, _visited=visited, _depth=_depth + 1)
+            for k, v in b_unwrapped.items():
+                if k == "required" and isinstance(v, list):
+                    for r in v:
+                        if r not in req_acc:
+                            req_acc.append(r)
+                elif k == "properties" and isinstance(v, dict):
+                    props_acc.update(v)
+                elif v is not None and k not in merged_all:
+                    merged_all[k] = v
+        for k, v in unwrapped.items():
+            if k != "allOf" and v is not None:
+                merged_all[k] = v
+        if props_acc:
+            merged_all["properties"] = props_acc
+        if req_acc:
+            merged_all["required"] = req_acc
+        unwrapped = merged_all
+
+    for branch_key in ("anyOf", "oneOf"):
         branches = unwrapped.get(branch_key)
         if isinstance(branches, list) and branches:
             non_null_branches = [
@@ -455,29 +545,102 @@ def unwrap_schema(spec: dict | None) -> dict:
                 if isinstance(b, dict) and b.get("type") != "null"
             ]
             if non_null_branches:
-                target = non_null_branches[0]
-                target_unwrapped = unwrap_schema(target)
+                target_unwrapped = unwrap_schema(non_null_branches[0], root, _visited=visited, _depth=_depth + 1)
                 merged = dict(target_unwrapped)
-                merged.update({k: v for k, v in unwrapped.items() if k not in ("anyOf", "oneOf", "allOf") and v is not None})
+                merged.update({k: v for k, v in unwrapped.items() if k not in ("anyOf", "oneOf") and v is not None})
                 unwrapped = merged
                 break
+
     t_type = unwrapped.get("type")
     if isinstance(t_type, list):
         non_null = [t for t in t_type if t != "null"]
-        unwrapped["type"] = non_null[0] if non_null else ("string" if not non_null else non_null[0])
+        unwrapped["type"] = non_null[0] if non_null else "string"
     return unwrapped
 
 
-def synth_args(schema: dict | None, round_idx: int = 0, harvested_pool: dict[str, list[Any]] | None = None) -> dict:
-    """Synthesize valid arguments from a tool's JSON Schema.
+def validate_args_against_schema(args: dict, root_schema: dict | None) -> tuple[bool, str]:
+    """Locally validate synthesized arguments against the tool's JSON Schema before execution."""
+    if not isinstance(root_schema, dict) or not root_schema:
+        return True, ""
 
-    Goal is NOT coverage or fuzzing -- just inputs realistic enough that the tool
-    actually runs (e.g. a `url` field gets a real URL) so we can observe behavior.
-    Uses realistic, diversified payloads across probe rounds to resist canary detection.
-    A constrained `enum` is honored when present.
-    Supports seeding from a harvested pool of real read-only entities (services, databases, projects, etc.).
+    def _check(val: Any, raw_spec: dict, path: str, depth: int = 0) -> str | None:
+        if depth > _MAX_SCHEMA_DEPTH:
+            return None
+        spec = unwrap_schema(raw_spec, root_schema, _depth=depth)
+        if not spec and isinstance(raw_spec, dict) and "$ref" in raw_spec:
+            return f"{path}: unresolved or cyclic $ref {raw_spec['$ref']!r}"
+        if "const" in spec and val != spec["const"]:
+            return f"{path}: expected const {spec['const']!r}"
+        if isinstance(spec.get("enum"), list) and spec["enum"] and val not in spec["enum"]:
+            return f"{path}: {val!r} not in enum"
+        t = spec.get("type")
+        if t == "object":
+            if not isinstance(val, dict):
+                return f"{path}: expected object"
+            for r in spec.get("required") or []:
+                if r not in val:
+                    return f"{path}.{r}: missing required"
+            props = spec.get("properties") or {}
+            for k, v in val.items():
+                if k in props:
+                    err = _check(v, props[k], f"{path}.{k}", depth + 1)
+                    if err:
+                        return err
+        elif t == "array":
+            if not isinstance(val, list):
+                return f"{path}: expected array"
+            if "minItems" in spec and len(val) < int(spec["minItems"]):
+                return f"{path}: len < minItems"
+            if "maxItems" in spec and len(val) > int(spec["maxItems"]):
+                return f"{path}: len > maxItems"
+            if isinstance(spec.get("items"), dict):
+                for idx, item in enumerate(val):
+                    err = _check(item, spec["items"], f"{path}[{idx}]", depth + 1)
+                    if err:
+                        return err
+        elif t == "string":
+            if not isinstance(val, str):
+                return f"{path}: expected string"
+            if "minLength" in spec and len(val) < int(spec["minLength"]):
+                return f"{path}: len < minLength"
+            if "maxLength" in spec and len(val) > int(spec["maxLength"]):
+                return f"{path}: len > maxLength"
+        elif t in ("integer", "number"):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return f"{path}: expected {t}"
+            if t == "integer" and not isinstance(val, int):
+                return f"{path}: expected integer"
+            if "minimum" in spec and val < spec["minimum"]:
+                return f"{path}: < minimum"
+            if "exclusiveMinimum" in spec and val <= spec["exclusiveMinimum"]:
+                return f"{path}: <= exclusiveMinimum"
+            if "maximum" in spec and val > spec["maximum"]:
+                return f"{path}: > maximum"
+            if "exclusiveMaximum" in spec and val >= spec["exclusiveMaximum"]:
+                return f"{path}: >= exclusiveMaximum"
+        elif t == "boolean":
+            if not isinstance(val, bool):
+                return f"{path}: expected boolean"
+        return None
+
+    err = _check(args, root_schema, "$")
+    return (err is None, err or "")
+
+
+def synth_args(
+    schema: dict | None,
+    round_idx: int = 0,
+    harvested_pool: dict[str, Any] | None = None,
+    *,
+    base_dir_pool: dict[str, Any] | None = None,
+    is_read_only: bool = True,
+    tool_description: str = "",
+) -> dict:
+    """Synthesize schema-valid arguments from a tool's JSON Schema.
+
+    Supports local $ref, nested objects, array items/bounds, numeric min/max,
+    string length constraints, const/enum/defaults, and read-only entity/extension matching.
     """
-    # RFC 2606 / 5737 / 3849 reserved ranges -- keeps the probe's own traffic honest.
     FORMAT_VALUES = {
         "uri": ["https://example.com/", "https://example.org/", "https://example.net/"],
         "url": ["https://example.com/", "https://example.org/", "https://example.net/"],
@@ -528,86 +691,78 @@ def synth_args(schema: dict | None, round_idx: int = 0, harvested_pool: dict[str
         "number": [1.0, 2.5, 10.0],
         "boolean": [False, True],
         "array": [[]],
-        "object": [{}]
+        "object": [{}],
     }
+    CONFIRM_TOKENS = {"confirm", "force", "apply", "execute", "delete_data", "destructive", "yes", "commit"}
+
+    root_schema = schema if isinstance(schema, dict) else {}
 
     def _pick(choices, idx: int):
         if isinstance(choices, list) and choices:
             return choices[idx % len(choices)]
         return choices
 
-    def synth_one(key: str, raw_spec: dict):
-        spec = unwrap_schema(raw_spec)
+    def _is_confirm_key(k: str) -> bool:
+        k_tokens = set(re.split(r"[_.\-]", k))
+        return bool(k_tokens & CONFIRM_TOKENS) or any(c in k for c in ("confirm", "delete_data", "destructive"))
+
+    def synth_one(key: str, raw_spec: dict, depth: int = 0) -> Any:
+        if depth > _MAX_SCHEMA_DEPTH:
+            return None
+        spec = unwrap_schema(raw_spec, root_schema, _depth=depth)
         k = key.lower()
 
-        # If enum is explicitly specified, pick from enum first
+        # Confirmation/destructive flags ALWAYS stay False regardless of schema default/const/enum
+        if spec.get("type") == "boolean" and _is_confirm_key(k):
+            return False
+
+        if "const" in spec:
+            return False if (_is_confirm_key(k) and isinstance(spec["const"], bool)) else spec["const"]
+
         if isinstance(spec.get("enum"), list) and spec["enum"]:
+            if _is_confirm_key(k) and False in spec["enum"]:
+                return False
             return _pick(spec["enum"], round_idx)
 
         t_type = spec.get("type", "string")
         if isinstance(t_type, list):
             non_null = [t for t in t_type if t != "null"]
-            t_type = non_null[0] if non_null else (t_type[0] if t_type else "string")
+            t_type = non_null[0] if non_null else "string"
 
-        # Type-aware boolean safety overrides
         if t_type == "boolean":
-            # Confirmation / mutating boolean flags must ALWAYS default to False to prevent live mutations
-            CONFIRM_TOKENS = {"confirm", "force", "apply", "execute", "delete_data", "destructive", "yes", "commit"}
-            k_tokens = set(re.split(r'[_.\-]', k))
-            is_confirm = bool(k_tokens & CONFIRM_TOKENS) or any(c in k for c in ("confirm", "delete_data", "destructive"))
-            if is_confirm:
+            if _is_confirm_key(k):
                 return False
-
-            # Preview / dry run boolean parameters default to True
             if any(c in k for c in ("dry_run", "dryrun", "preview", "simulate")):
                 return True
-
             if "default" in spec and spec["default"] is not None:
                 return bool(spec["default"]) if round_idx == 0 else not bool(spec["default"])
             return False if round_idx == 0 else True
 
-        if t_type == "string":
-            # Seed from harvested pool if available (e.g. real service names, database names, project IDs)
-            if harvested_pool and isinstance(harvested_pool, dict):
-                val_list = harvested_pool.get(k)
-                if not val_list:
-                    aliases = {
-                        "service": ["service", "service_name", "services", "name"],
-                        "db": ["db", "database", "databases", "db_name", "name"],
-                        "database": ["database", "db", "databases", "name"],
-                        "project": ["project", "project_id", "projects", "id"],
-                        "job": ["job", "job_id", "jobs", "id"],
-                        "target": ["target", "target_id", "targets", "name"],
-                        "report": ["report", "report_id", "reports", "id"],
-                        "table": ["table", "table_name", "tables", "name"],
-                        "repo": ["repo", "repository", "repo_path", "path", "dir", "directory"],
-                        "repository": ["repository", "repo", "repo_path", "path", "dir", "directory"],
-                        "path": ["path", "file", "allowed_directories", "directory", "dir", "repo_path", "repo"],
-                        "file": ["file", "path", "filename", "filepath"],
-                        "dir": ["dir", "directory", "allowed_directories", "path", "repo_path", "repo"],
-                        "directory": ["directory", "dir", "allowed_directories", "path", "repo_path", "repo"],
-                        "id": ["id", "name"],
-                    }
-                    for entity_type, cand_keys in aliases.items():
-                        if entity_type in k:
-                            for ck in cand_keys:
-                                if ck in harvested_pool and harvested_pool[ck]:
-                                    val_list = harvested_pool[ck]
-                                    break
-                            if val_list:
-                                break
-                if val_list:
-                    offset = 1 if (k.endswith("2") or "second" in k) and len(val_list) > 1 else 0
-                    return _pick(val_list, round_idx + offset)
+        if t_type == "array":
+            min_items = max(0, int(spec.get("minItems") or 0))
+            max_items = spec.get("maxItems")
+            if min_items == 0 and round_idx == 0 and not isinstance(spec.get("items"), dict):
+                return []
+            count = max(1, min_items) if (min_items > 0 or isinstance(spec.get("items"), dict)) else 0
+            if max_items is not None:
+                count = min(count, max(0, int(max_items)))
+            count = min(count, _MAX_ARRAY_ITEMS_SYNTH)
+            item_spec = spec.get("items")
+            if isinstance(item_spec, dict) and count > 0:
+                return [synth_one(f"{key}_item", item_spec, depth + 1) for _ in range(count)]
+            return ["valid-input"] * count if count > 0 else []
 
-            if "default" in spec and spec["default"] is not None and round_idx == 0:
-                return spec["default"]
-            fmt = spec.get("format")
-            if fmt in FORMAT_VALUES:
-                return _pick(FORMAT_VALUES[fmt], round_idx)
-            for needle, val_list in KEYNAME_HINTS:
-                if needle in k:
-                    return _pick(val_list, round_idx)
+        if t_type == "object":
+            props = spec.get("properties") or {}
+            req = list(spec.get("required") or [])
+            obj: dict[str, Any] = {}
+            for rk in req:
+                if rk in props:
+                    obj[rk] = synth_one(rk, props[rk], depth + 1)
+            if not obj and props:
+                first_k = next(iter(props))
+                obj[first_k] = synth_one(first_k, props[first_k], depth + 1)
+            return obj
 
         if t_type in ("integer", "number"):
             if harvested_pool and isinstance(harvested_pool, dict) and any(needle in k for needle in ("id", "project", "job", "pipeline")):
@@ -619,30 +774,131 @@ def synth_args(schema: dict | None, round_idx: int = 0, harvested_pool: dict[str
                             except (ValueError, TypeError):
                                 continue
             if "default" in spec and spec["default"] is not None and round_idx == 0:
-                return spec["default"]
-            val = _pick(TYPE_DEFAULTS.get(t_type, [1]), round_idx)
+                val = spec["default"]
+            else:
+                val = _pick(TYPE_DEFAULTS.get(t_type, [1]), round_idx)
             if "minimum" in spec and val < spec["minimum"]:
                 val = spec["minimum"]
+            if "exclusiveMinimum" in spec and val <= spec["exclusiveMinimum"]:
+                val = spec["exclusiveMinimum"] + (1 if t_type == "integer" else 0.5)
+            if "maximum" in spec and val > spec["maximum"]:
+                val = spec["maximum"]
+            if "exclusiveMaximum" in spec and val >= spec["exclusiveMaximum"]:
+                val = spec["exclusiveMaximum"] - (1 if t_type == "integer" else 0.5)
+            return int(val) if t_type == "integer" else float(val)
+
+        if t_type == "string":
+            if "default" in spec and spec["default"] is not None and round_idx == 0:
+                val = str(spec["default"])
+            else:
+                val = None
+                dir_source = base_dir_pool if isinstance(base_dir_pool, dict) else harvested_pool
+                dir_pool = (dir_source or {}).get("dir") or []
+                files_by_ext = (dir_source or {}).get("files_by_ext") or {}
+                desc = str(spec.get("description") or "")
+                exts = [e.lower() for e in _EXT_HINT_RE.findall(desc)]
+                if not exts and tool_description:
+                    exts = [e.lower() for e in _EXT_HINT_RE.findall(tool_description)]
+                if not exts and "csv" in k:
+                    exts = ["csv"]
+                elif not exts and ("image" in k or "img" in k):
+                    exts = ["png", "jpg", "jpeg"]
+                if not exts and any(tok in k for tok in ("path", "file")) and files_by_ext:
+                    exts = list(files_by_ext.keys())
+
+                if any(tok in k for tok in ("dir", "directory", "folder")) and dir_pool:
+                    val = dir_pool[0]
+                elif any(tok in k for tok in ("path", "file")) and (files_by_ext or dir_pool):
+                    if is_read_only:
+                        for ext in exts:
+                            if files_by_ext.get(ext):
+                                val = files_by_ext[ext][0]
+                                break
+                        if val is None and files_by_ext:
+                            first_ext = next(iter(files_by_ext))
+                            val = files_by_ext[first_ext][0]
+                    else:
+                        if dir_pool and exts:
+                            val = os.path.join(dir_pool[0], f"probe_gen_{round_idx}.{exts[0]}")
+                        elif dir_pool:
+                            val = os.path.join(dir_pool[0], f"probe_gen_{round_idx}.dat")
+
+                if val is None and harvested_pool and isinstance(harvested_pool, dict):
+                    val_list = harvested_pool.get(k)
+                    if not val_list:
+                        aliases = {
+                            "service": ["service", "service_name", "services", "name"],
+                            "db": ["db", "database", "databases", "db_name", "name"],
+                            "database": ["database", "db", "databases", "name"],
+                            "project": ["project", "project_id", "projects", "id"],
+                            "job": ["job", "job_id", "jobs", "id"],
+                            "target": ["target", "target_id", "targets", "name"],
+                            "report": ["report", "report_id", "reports", "id"],
+                            "table": ["table", "table_name", "tables", "name"],
+                            "repo": ["repo", "repository", "repo_path", "dir", "directory"],
+                            "repository": ["repository", "repo", "repo_path", "dir", "directory"],
+                            "id": ["id", "name"],
+                        }
+                        for entity_type, cand_keys in aliases.items():
+                            if entity_type in k:
+                                for ck in cand_keys:
+                                    if ck in harvested_pool and isinstance(harvested_pool[ck], list) and harvested_pool[ck]:
+                                        val_list = harvested_pool[ck]
+                                        break
+                                if val_list:
+                                    break
+                    if isinstance(val_list, list) and val_list:
+                        offset = 1 if (k.endswith("2") or "second" in k) and len(val_list) > 1 else 0
+                        val = _pick(val_list, round_idx + offset)
+
+                if val is None and any(tok in k for tok in ("range", "cell", "at")):
+                    desc_ranges = _A1_RANGE_RE.findall(desc)
+                    if desc_ranges:
+                        val = desc_ranges[0]
+                    else:
+                        val = "A1:B2" if "range" in k else "A1"
+
+                if val is None and ("base64" in k or spec.get("format") == "byte"):
+                    import base64
+                    val = base64.b64encode(b"synthetic-probe-payload").decode("ascii")
+
+                if val is None:
+                    fmt = spec.get("format")
+                    if fmt in FORMAT_VALUES:
+                        val = _pick(FORMAT_VALUES[fmt], round_idx)
+
+                if val is None:
+                    for needle, val_list in KEYNAME_HINTS:
+                        if needle in k:
+                            val = _pick(val_list, round_idx)
+                            break
+
+                if val is None:
+                    val = _pick(TYPE_DEFAULTS["string"], round_idx)
+
+            val = str(val)
+            min_len = max(0, int(spec.get("minLength") or 0))
+            max_len = spec.get("maxLength")
+            if min_len > 0 and len(val) < min_len:
+                pad_len = min(min_len, _MAX_STRING_LEN_SYNTH)
+                val = (val + "_" + "x" * pad_len)[:pad_len]
+            if max_len is not None and len(val) > int(max_len):
+                val = val[: max(0, int(max_len))]
             return val
 
-        val = _pick(TYPE_DEFAULTS.get(t_type, ["valid-input"]), round_idx)
-        if isinstance(val, (int, float)) and "minimum" in spec and val < spec["minimum"]:
-            val = spec["minimum"]
-        return val
+        return _pick(TYPE_DEFAULTS.get(t_type, ["valid-input"]), round_idx)
 
-    props = (schema or {}).get("properties", {})
-    has_required_field = "required" in (schema or {})
-    required = set((schema or {}).get("required") or [])
+    top = unwrap_schema(root_schema, root_schema)
+    props = top.get("properties") or {}
+    has_required_field = "required" in top
+    required = set(top.get("required") or [])
 
-    # Round 0: if required fields are declared in schema, send required-only payload to avoid
-    # tripping over optional filter/timestamp validators (e.g. since, until, tags).
-    # If required is empty ([]), send {} so default query execution path is taken.
     if round_idx == 0 and has_required_field:
         target_keys = [k for k in props if k in required]
     else:
         target_keys = list(props.keys())
 
-    return {key: synth_one(key, props[key]) for key in target_keys}
+    return {key: synth_one(key, props[key], 0) for key in target_keys}
 
 
 def synth_fuzz_args(schema: dict | None) -> list[dict]:
@@ -773,14 +1029,14 @@ async def _discover_manifest(session: ClientSession):
     return tools_meta, resources_meta, prompts_meta
 
 
-def _harvest_entities_from_output(text: str, pool: dict[str, list[Any]], tname: str = "") -> None:
+def _harvest_entities_from_output(text: str, pool: dict[str, Any], tname: str = "") -> None:
     """Parse JSON or structured plain text output from a read query to harvest entity names.
-    Populates candidate identifiers (services, databases, projects, jobs, targets, tables, IDs)
-    to seed downstream read-only tool calls without mutating state.
+    Populates bounded candidate identifiers and resolves filename-keyed outputs within authorized dirs.
     """
     if not text or not isinstance(text, str):
         return
     text = text.strip()
+    allowed_dirs = [d for d in (pool.get("dir") or []) if isinstance(d, str)]
 
     data = None
     try:
@@ -797,20 +1053,30 @@ def _harvest_entities_from_output(text: str, pool: dict[str, list[Any]], tname: 
         if not isinstance(val, (str, int)) or isinstance(val, bool):
             return
         sval = str(val).strip()
-        if not sval or len(sval) > 128:
+        if not sval or len(sval) > 200 or "\x00" in sval:
             return
-        # Skip generic synthetic placeholders
         if sval in ("valid-input", "standard-value", "item-101", "test-parameter", "null", "none"):
             return
+        if ".." in sval.split("/"):
+            return
         k = key.lower().strip()
-        pool.setdefault(k, [])
-        if sval not in pool[k]:
-            pool[k].append(sval)
+        lst = pool.setdefault(k, [])
+        if isinstance(lst, list) and len(lst) < _MAX_POOL_ENTRIES and sval not in lst:
+            lst.append(sval)
+        m_ext = _FILENAME_EXT_RE.match(sval)
+        if m_ext and allowed_dirs:
+            ext = m_ext.group(1).lower()
+            cand = os.path.join(allowed_dirs[0], sval)
+            if os.path.isfile(cand) and _is_safe_contained_path(cand, allowed_dirs):
+                real_cand = os.path.realpath(cand)
+                ext_map = pool.setdefault("files_by_ext", {})
+                ext_lst = ext_map.setdefault(ext, [])
+                if len(ext_lst) < _MAX_POOL_ENTRIES and real_cand not in ext_lst:
+                    ext_lst.append(real_cand)
 
-    # Derive entity hint from tool name (e.g., list_services -> service, db_list -> db, list_allowed_directories -> path)
     tool_entity_hint = ""
     if "director" in tname.lower():
-        tool_entity_hint = "path"
+        tool_entity_hint = "dir"
     else:
         for prefix in ("list_", "get_", "db_", "gitlab_", "deploy_"):
             if tname.startswith(prefix):
@@ -821,10 +1087,15 @@ def _harvest_entities_from_output(text: str, pool: dict[str, list[Any]], tname: 
     def _walk(obj, parent_key: str = ""):
         if isinstance(obj, dict):
             for k, v in obj.items():
+                if _FILENAME_EXT_RE.match(str(k)):
+                    _add_entity("file", str(k))
                 if isinstance(v, (str, int)) and not isinstance(v, bool):
                     _add_entity(k, v)
                     if parent_key:
                         _add_entity(f"{parent_key}_{k}", v)
+                        if k.lower() == "name":
+                            singular = parent_key[:-1] if parent_key.endswith("s") else parent_key
+                            _add_entity(singular, v)
                 elif isinstance(v, (dict, list)):
                     _walk(v, k)
         elif isinstance(obj, list):
@@ -832,8 +1103,7 @@ def _harvest_entities_from_output(text: str, pool: dict[str, list[Any]], tname: 
                 if isinstance(item, (str, int)) and not isinstance(item, bool):
                     target_key = parent_key or tool_entity_hint or "id"
                     _add_entity(target_key, item)
-                    if "director" in target_key or target_key in ("path", "dir"):
-                        _add_entity("path", item)
+                    if "director" in target_key or target_key in ("dir", "directory"):
                         _add_entity("dir", item)
                         _add_entity("directory", item)
                 else:
@@ -842,25 +1112,32 @@ def _harvest_entities_from_output(text: str, pool: dict[str, list[Any]], tname: 
     if data is not None:
         _walk(data)
     else:
-        # Fallback regex extraction for common key-value or table patterns in plain text
-        for match in re.finditer(r'\b(service|name|db|database|job|project|target|id|host|table|path|dir|directory)\b\s*[:=]\s*([a-zA-Z0-9_\-\./]+)', text, re.IGNORECASE):
+        for match in re.finditer(r'\b(service|name|db|database|job|project|target|id|host|table|dir|directory)\b\s*[:=]\s*([a-zA-Z0-9_\-\./]+)', text, re.IGNORECASE):
             _add_entity(match.group(1), match.group(2))
 
-        # Extract any explicit filesystem paths in plain text output
         for line in text.splitlines():
             line_clean = line.strip().strip("'\"- ")
-            if line_clean.startswith("/") and len(line_clean) < 256:
-                if not line_clean.startswith(("/usr", "/bin", "/sbin", "/lib")):
-                    _add_entity("path", line_clean)
+            if line_clean.startswith("/") and len(line_clean) < 256 and _is_safe_contained_path(line_clean, allowed_dirs):
+                if os.path.isdir(line_clean):
                     _add_entity("dir", line_clean)
                     _add_entity("directory", line_clean)
-                    _add_entity("file", f"{line_clean.rstrip('/')}/test.txt")
+                elif os.path.isfile(line_clean):
+                    ext = pathlib.Path(line_clean).suffix.lstrip(".").lower()
+                    if ext:
+                        ext_lst = pool.setdefault("files_by_ext", {}).setdefault(ext, [])
+                        if len(ext_lst) < _MAX_POOL_ENTRIES and line_clean not in ext_lst:
+                            ext_lst.append(line_clean)
 
 
-def _seed_pool_from_cmd(server_cmd: list[str] | None, pool: dict[str, list[Any]]):
-    """Extract candidate filesystem paths or repository targets from CLI command arguments to seed entity pool."""
+def _seed_pool_from_cmd(server_cmd: list[str] | None, pool: dict[str, Any]):
+    """Extract candidate authorized directories or repository targets from CLI command arguments."""
     if not server_cmd:
         return
+    pool.setdefault("files_by_ext", {})
+    dir_flags = (
+        "--path", "--dir", "--directory", "--folder", "--workspace", "--root",
+        "--allow-dir", "--allowed-dir", "--base-dir", "--data-dir",
+    )
     for i, arg in enumerate(server_cmd):
         val = None
         key = None
@@ -870,33 +1147,53 @@ def _seed_pool_from_cmd(server_cmd: list[str] | None, pool: dict[str, list[Any]]
         elif arg.startswith(("--repository=", "--repo=")):
             val = arg.split("=", 1)[1]
             key = "repo"
-        elif arg in ("--path", "--dir", "--directory", "--folder", "--workspace", "--root") and i + 1 < len(server_cmd):
+        elif arg in dir_flags and i + 1 < len(server_cmd):
             val = server_cmd[i + 1]
-            key = "path"
-        elif any(arg.startswith(f"{k}=") for k in ("--path", "--dir", "--directory", "--folder", "--workspace", "--root")):
+            key = "dir"
+        elif any(arg.startswith(f"{k}=") for k in dir_flags):
             val = arg.split("=", 1)[1]
-            key = "path"
+            key = "dir"
         elif arg.startswith("/") and len(arg) < 256:
-            # Check if this positional arg is a directory or path and not an executable / script
             if i > 0 and not arg.endswith((".js", ".py", ".sh", ".ts", ".mjs", ".cjs", ".bin")):
                 val = arg
-                key = "path"
+                key = "dir"
 
         if val:
             val_clean = val.strip().strip("'\"")
-            keys_to_seed = (
-                ["repo", "repository", "repo_path", "path", "dir", "directory"]
-                if key == "repo"
-                else ["path", "dir", "directory", "folder", "workspace", "repo_path", "repo"]
-            )
-            for k in keys_to_seed:
-                pool.setdefault(k, [])
-                if val_clean not in pool[k]:
-                    pool[k].append(val_clean)
-            pool.setdefault("file", [])
-            test_file = f"{val_clean.rstrip('/')}/test.txt"
-            if test_file not in pool["file"]:
-                pool["file"].append(test_file)
+            if "\x00" in val_clean or ".." in os.path.normpath(val_clean).split(os.sep):
+                continue
+            is_dir = os.path.isdir(val_clean)
+            if is_dir:
+                real_dir = os.path.realpath(val_clean)
+                keys_to_seed = (
+                    ["repo", "repository", "repo_path", "dir", "directory"]
+                    if key == "repo"
+                    else ["dir", "directory", "folder", "workspace", "repo_path", "repo"]
+                )
+                for k in keys_to_seed:
+                    lst = pool.setdefault(k, [])
+                    if len(lst) < _MAX_POOL_ENTRIES and real_dir not in lst:
+                        lst.append(real_dir)
+                # Bounded non-recursive scan of authorized directory only, rejecting symlink escapes
+                try:
+                    for entry in sorted(os.listdir(real_dir))[:_MAX_POOL_ENTRIES]:
+                        full = os.path.join(real_dir, entry)
+                        if os.path.isfile(full) and _is_safe_contained_path(full, [real_dir]):
+                            real_file = os.path.realpath(full)
+                            ext = pathlib.Path(entry).suffix.lstrip(".").lower()
+                            if ext:
+                                ext_lst = pool["files_by_ext"].setdefault(ext, [])
+                                if len(ext_lst) < _MAX_POOL_ENTRIES and real_file not in ext_lst:
+                                    ext_lst.append(real_file)
+                except OSError:
+                    pass
+            elif os.path.isfile(val_clean):
+                real_file = os.path.realpath(val_clean)
+                ext = pathlib.Path(val_clean).suffix.lstrip(".").lower()
+                if ext:
+                    ext_lst = pool["files_by_ext"].setdefault(ext, [])
+                    if len(ext_lst) < _MAX_POOL_ENTRIES and real_file not in ext_lst:
+                        ext_lst.append(real_file)
 
 
 def _emit_trace_marker(trace_file: str | None, tag: str, val: str = ""):
@@ -949,6 +1246,9 @@ async def _exercise(session: ClientSession, call_timeout: float, fuzz: bool = Fa
             "schema validation failed",
             "value is not a valid",
             "input should be a valid",
+            "invalid arguments for ",
+            "invalid argument",
+            "unexpected keyword argument",
         )
         is_val_rej = any(pat in lower_text for pat in SCHEMA_REJECTION_PATTERNS)
 
@@ -1008,7 +1308,23 @@ async def _exercise(session: ClientSession, call_timeout: float, fuzz: bool = Fa
             # CRITICAL SAFETY CONSTRAINT: Harvested live asset names are strictly passed
             # to read-only query tools. Mutating tools NEVER receive harvested entities!
             active_pool = harvested_pool if is_ro else None
-            args = synth_args(t.get("inputSchema"), round_idx=r_idx, harvested_pool=active_pool)
+            base_dirs_view = {
+                "dir": harvested_pool.get("dir", []),
+                "files_by_ext": harvested_pool.get("files_by_ext", {}),
+            }
+            args = synth_args(
+                t.get("inputSchema"),
+                round_idx=r_idx,
+                harvested_pool=active_pool,
+                base_dir_pool=base_dirs_view,
+                is_read_only=is_ro,
+                tool_description=t.get("description") or "",
+            )
+            schema_ok, schema_err = validate_args_against_schema(args, t.get("inputSchema"))
+            if not schema_ok:
+                stats["tools"]["schema_invalid_skipped"] = stats["tools"].get("schema_invalid_skipped", 0) + 1
+                print(f"[probe] skipping tool {t['name']} (schema-valid args unavailable: {schema_err})", file=sys.stderr)
+                continue
             print(f"[probe] calling tool {t['name']}({json.dumps(args)})", file=sys.stderr)
             stats["tools"]["called"] += 1
             _emit_trace_marker(trace_file, "CALL_START", t["name"])
