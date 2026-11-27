@@ -94,4 +94,16 @@ When adding new test servers to `targets/`:
 
 You do not need to open an issue before every contribution. For substantial changes, opening an issue first can help agree on the approach before investing in implementation.
 
+---
+
+## 7. Release & Pre-Publication Validation Policy
+
+No `mcp-behave` release may be published to PyPI, npm, or the MCP Registry without first passing the mandatory pre-publication validation gate documented in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md):
+
+1. All focused regression tests and full macOS/Linux suites pass, with independent Codex review approval.
+2. Distribution artifacts (wheel, sdist, npm tarball) are built locally and their commit, tree, and SHA-256 hashes are recorded.
+3. The actual candidate wheel is installed in isolated evaluation containers (no local source imports or `PYTHONPATH` overrides) and validated against the six-server core application suite (MotherDuck MCP, Excel MCP Server, Qdrant MCP, DBHub, MCP Memory Service, and Desktop Commander MCP).
+4. Results are compared against the previous published release; any new security regression, unexplained functional failure, or misleading confidence claim blocks publication.
+5. Explicit owner approval is required before publishing the exact validated artifacts.
+
 Thank you for helping make `mcp-behave` more reliable and useful.
