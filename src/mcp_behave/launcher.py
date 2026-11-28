@@ -288,37 +288,61 @@ async def terminate_process_group(
     # cannot tell us whether the original group still has members.
     pgid = proc.pid
     loop = asyncio.get_running_loop()
+    eperm_reported = False
 
-    def signal_group(sig: int) -> bool:
+    def signal_group(sig: int) -> str:
+        nonlocal eperm_reported
         try:
             os.killpg(pgid, sig)
+            return "signaled"
         except ProcessLookupError:
-            return False
+            return "gone"
+        except PermissionError as exc:
+            if not eperm_reported:
+                print(f"mcp-behave wrap: cannot signal owned group {pgid}: {exc}", file=sys.stderr)
+                eperm_reported = True
+            return "eperm"
         except OSError as exc:
             print(f"mcp-behave wrap: cannot signal owned group {pgid}: {exc}", file=sys.stderr)
-        return True
+            return "error"
 
-    async def wait_until_gone(timeout: float) -> bool:
+    async def wait_until_gone(timeout: float) -> str:
         deadline = loop.time() + timeout
         while True:
-            if not signal_group(0):
+            status = signal_group(0)
+            if status == "gone":
                 # Once the group is absent, never signal that numeric ID again.
-                return True
+                return "gone"
+            if status == "eperm":
+                # On macOS, a departing/exited session leader frequently causes killpg(..., 0)
+                # to return EPERM. Do not treat EPERM as gone, and do not spin-log.
+                return "eperm"
             remaining = deadline - loop.time()
             if remaining <= 0:
-                return False
+                return "alive"
             await asyncio.sleep(min(PROCESS_POLL_INTERVAL, remaining))
 
-    gone = await wait_until_gone(grace_period if original_exit_code is None else 0)
+    state = await wait_until_gone(grace_period if original_exit_code is None else 0)
     for sig, timeout in ((signal.SIGTERM, TERM_TIMEOUT), (signal.SIGKILL, KILL_TIMEOUT)):
-        if gone:
+        if state in ("gone", "eperm"):
             break
-        if not signal_group(sig):
-            gone = True
+        sig_status = signal_group(sig)
+        if sig_status in ("gone", "eperm"):
+            state = sig_status
             break
-        gone = await wait_until_gone(timeout)
+        state = await wait_until_gone(timeout)
 
-    if not gone:
+    if state == "eperm" and proc.returncode is None:
+        # Fallback to direct root termination if group signaling was denied while root lives
+        try:
+            proc.terminate()
+            await asyncio.wait_for(wait_for_root_exit(proc), timeout=TERM_TIMEOUT)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    elif state == "alive":
         print(f"mcp-behave wrap: incomplete cleanup: group {pgid} still exists after SIGKILL",
               file=sys.stderr)
     if proc.returncode is None:
