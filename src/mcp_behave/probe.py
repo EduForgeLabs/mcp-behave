@@ -228,7 +228,12 @@ def _tracer_cache_dir() -> str:
 
     for d in candidates:
         try:
-            os.makedirs(d, exist_ok=True)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            st = os.stat(d)
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                continue
+            if (st.st_mode & 0o022) != 0:
+                continue
             test_file = os.path.join(d, ".write_test")
             with open(test_file, "w") as f:
                 f.write("ok")
@@ -239,8 +244,43 @@ def _tracer_cache_dir() -> str:
     return tempfile.gettempdir()
 
 
+_TRACER_ABI_VERSION = "abi1"
+
+
+def _tracer_content_key(src_path: str, platform_tag: str, arch_tag: str, flags: tuple[str, ...]) -> str:
+    """Compute a content-addressed cache key from C source digest, platform, arch, flags, and ABI."""
+    h = hashlib.sha256()
+    with open(src_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    h.update(f"|{platform_tag}|{arch_tag}|{' '.join(flags)}|{_TRACER_ABI_VERSION}".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _atomic_compile_tracer(cc: str, compile_args: list[str], target_path: str, ext: str) -> bool:
+    """Compile tracer into a unique temp file in cache dir and atomically publish via os.replace."""
+    import subprocess
+    cache_dir = os.path.dirname(target_path)
+    fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".tmp_mcpbehave_trace_", suffix=ext)
+    os.close(fd)
+    try:
+        subprocess.run(
+            [cc, *compile_args, "-o", tmp_path],
+            check=True, capture_output=True, text=True, timeout=90,
+        )
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, target_path)
+        return True
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def _macos_tracer_dylib() -> str | None:
-    """Compile (once, cached) the DYLD interposition dylib and return its path.
+    """Compile (once, content-addressed) the DYLD interposition dylib and return its path.
 
     We ship the .c source in the package and build it locally so the dylib
     always matches the host arch. Returns None if we can't build it (no cc),
@@ -250,29 +290,22 @@ def _macos_tracer_dylib() -> str | None:
     if not os.path.exists(src):
         return None
     cache = _tracer_cache_dir()
-    dylib = os.path.join(cache, "libmcpbehave_trace.dylib")
-    # Rebuild if missing or older than the source (e.g. after a package update).
-    if os.path.exists(dylib) and os.path.getmtime(dylib) >= os.path.getmtime(src):
-        return dylib
     cc = shutil.which("cc") or shutil.which("clang")
-    if not cc:
-        return None
-    import subprocess
-    # Build UNIVERSAL2 (arm64 + x86_64). The target interpreter's arch may
-    # differ from ours -- e.g. an x86_64 conda python (under Rosetta) on an
-    # Apple Silicon host. A single-arch dylib whose slice doesn't match the
-    # target makes dyld ABORT the injected process (surfaces as "connection
-    # closed"). A fat dylib loads into either. Fall back to native-only if the
-    # universal build fails (e.g. a missing SDK slice).
     last = ""
     for arch_flags in (["-arch", "arm64", "-arch", "x86_64"],
                        ["-arch", platform.machine()]):
-        try:
-            subprocess.run([cc, *arch_flags, "-dynamiclib", "-O2",
-                            "-o", dylib, src],
-                           check=True, capture_output=True, text=True, timeout=90)
+        arch_tag = "_".join(a for a in arch_flags if a != "-arch")
+        flags = tuple(arch_flags) + ("-dynamiclib", "-O2")
+        key = _tracer_content_key(src, "darwin", arch_tag, flags)
+        dylib = os.path.join(cache, f"libmcpbehave_trace_{key}.dylib")
+        if os.path.isfile(dylib) and os.path.getsize(dylib) > 0:
             return dylib
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if not cc:
+            return None
+        try:
+            if _atomic_compile_tracer(cc, [*flags, src], dylib, ".dylib"):
+                return dylib
+        except (OSError, Exception) as exc:
             last = getattr(exc, "stderr", str(exc))
     print(f"[probe] failed to build macOS tracer: {last}", file=sys.stderr)
     return None
@@ -309,7 +342,7 @@ def _target_is_hardened(exe: str) -> bool | None:
 
 
 def _linux_tracer_so() -> str | None:
-    """Compile (once, cached) the LD_PRELOAD shared library and return its path.
+    """Compile (once, content-addressed) the LD_PRELOAD shared library and return its path.
 
     We ship the .c source in the package and build it locally so the shared object
     always matches the host architecture and libc. Returns None if we can't build
@@ -319,18 +352,18 @@ def _linux_tracer_so() -> str | None:
     if not os.path.exists(src):
         return None
     cache = _tracer_cache_dir()
-    so = os.path.join(cache, "libmcpbehave_trace.so")
-    if os.path.exists(so) and os.path.getmtime(so) >= os.path.getmtime(src):
+    flags = ("-shared", "-fPIC", "-O2", "-ldl")
+    key = _tracer_content_key(src, "linux", platform.machine(), flags)
+    so = os.path.join(cache, f"libmcpbehave_trace_{key}.so")
+    if os.path.isfile(so) and os.path.getsize(so) > 0:
         return so
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
         return None
-    import subprocess
     try:
-        subprocess.run([cc, "-shared", "-fPIC", "-O2", "-o", so, src, "-ldl"],
-                       check=True, capture_output=True, text=True, timeout=90)
-        return so
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if _atomic_compile_tracer(cc, ["-shared", "-fPIC", "-O2", src, "-ldl"], so, ".so"):
+            return so
+    except (OSError, Exception) as exc:
         err = getattr(exc, "stderr", str(exc))
         print(f"[probe] failed to build Linux preload tracer: {err}", file=sys.stderr)
         return None
