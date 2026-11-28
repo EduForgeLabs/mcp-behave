@@ -85,7 +85,7 @@ jobs:
           /tmp/py-smoke/bin/mcp-behave --version
 
           mkdir -p /tmp/npm-smoke
-          npm install --prefix /tmp/npm-smoke --no-save dist/*.tgz
+          npm install --prefix /tmp/npm-smoke --no-save "$PWD"/dist/*.tgz
           test -x /tmp/npm-smoke/node_modules/.bin/mcp-behave
 
       - name: Generate provenance manifest and SHA-256 checksums
