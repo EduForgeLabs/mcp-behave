@@ -987,7 +987,7 @@ async def run_proxy(
             # Stop reading before close so a sender cannot prolong close by refilling the socket.
             tracer_server._stopped = True
             _close("tracer", tracer_server.close)
-            _incomplete("tracer telemetry", "socket drain unverified at shutdown (monitoring limitation; some trailing native events may be unread)")
+            _incomplete("tracer telemetry", "possible loss of unread datagrams at shutdown (monitoring limitation; not a server fault)")
             if attribution_engine is not None and shutdown_gap_reason is not None:
                 attribution_engine.record_telemetry_loss(
                     dropped_records=None,

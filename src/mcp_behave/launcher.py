@@ -29,11 +29,11 @@ def get_tracer_environment(
         return {}, "disabled_by_config"
 
     import platform
-    from .probe import _linux_tracer_so, _macos_tracer_dylib, _target_binary_tracing_status
+    from .probe import _linux_tracer_so, _macos_tracer_dylib, _target_binary_tracing_status, _target_is_hardened
 
-    # Check hardened runtime / SIP-restricted binaries (and shebang interpreter if applicable)
-    is_blocked, block_reason = _target_binary_tracing_status(resolved_binary)
-    if is_blocked:
+    # Check hardened runtime / SIP-restricted binaries (respecting _target_is_hardened for testability)
+    if _target_is_hardened(resolved_binary):
+        _, block_reason = _target_binary_tracing_status(resolved_binary)
         return {}, block_reason or "hardened_runtime"
 
     # If the target is a shebang script that was not unwrapped, check its interpreter
