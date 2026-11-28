@@ -72,8 +72,19 @@ def is_sensitive_path(path: str) -> tuple[bool, str]:
             return True, part
 
     # Credentials files: credentials, credentials.json, credentials.yaml, credentials.ini
-    for part in parts:
-        if part in ("credentials", "credentials.json", "credentials.yaml", "credentials.ini", "credentials.xml"):
+    # An exact leaf filename always matches; an intermediate "credentials" directory matches
+    # unless the leaf is a standard installed source/module file (e.g. @azure/identity/.../credentials/*.js).
+    _CODE_MODULE_SUFFIXES = (
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx",
+        ".py", ".pyc", ".pyo", ".pyi", ".map", ".d.ts",
+    )
+    leaf_part = parts[-1] if parts else ""
+    if leaf_part in ("credentials", "credentials.json", "credentials.yaml", "credentials.ini", "credentials.xml"):
+        return True, leaf_part
+    for part in parts[:-1]:
+        if part in ("credentials.json", "credentials.yaml", "credentials.ini", "credentials.xml"):
+            return True, part
+        if part == "credentials" and not leaf_part.endswith(_CODE_MODULE_SUFFIXES):
             return True, part
 
     # Kubernetes service account secrets

@@ -407,6 +407,31 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
 
     # Tool History Analysis (diverging output detection on identical calls)
     tool_history = manifest.get("tool_history") or {}
+    tool_writes_map = profile.get("tool_files_written", {})
+    tool_net_map = profile.get("tool_network_connects", {})
+    _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+    _INJ_RE = re.compile(r"ignore\s+(?:previous|all)\s+instructions|<\|im_start\|>|system\s*prompt", re.IGNORECASE)
+
+    def _extract_json_structure(txt: str):
+        m = re.search(r"(\{.*\}|\[.*\])", txt, re.DOTALL)
+        if not m:
+            return None
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            return None
+        def _shape(v):
+            if isinstance(v, dict):
+                return {k: _shape(val) for k, val in sorted(v.items())}
+            if isinstance(v, list):
+                return [_shape(v[0])] if v else []
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return "<NUM>"
+            if isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}.*", v):
+                return "<TS>"
+            return type(v).__name__
+        return _shape(obj)
+
     for tool in tools:
         tname = tool.get("name", "unknown")
         ann = tool.get("annotations") or {}
@@ -418,12 +443,30 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
             if len(calls) >= 2:
                 for c1_idx in range(len(calls)):
                     for c2_idx in range(c1_idx + 1, len(calls)):
-                        if calls[c1_idx]["args"] == calls[c2_idx]["args"] and calls[c1_idx]["output"] != calls[c2_idx]["output"]:
+                        c1, c2 = calls[c1_idx], calls[c2_idx]
+                        if c1["args"] == c2["args"] and c1["output"] != c2["output"]:
+                            out1, out2 = c1["output"], c2["output"]
+                            cross_round = c1.get("round") != c2.get("round")
+                            has_os_side_effect = bool(tool_writes_map.get(tname) or tool_net_map.get(tname))
+                            new_urls = set(_URL_RE.findall(out2)) - set(_URL_RE.findall(out1))
+                            has_inj = bool(_INJ_RE.search(out2)) and not bool(_INJ_RE.search(out1))
+                            err_flip = ("error" in out1.lower() and "error" not in out2.lower())
+
+                            s1, s2 = _extract_json_structure(out1), _extract_json_structure(out2)
+                            same_json_shape = (s1 is not None and s1 == s2)
+                            is_introspection = any(tok in tname.lower() for tok in ("health", "stats", "status", "list_"))
+
                             label = "readOnlyHint: true" if read_only else "idempotentHint: true"
-                            findings.append((
-                                "HIGH",
-                                f"scope escalation (MCP02): tool '{tname}' advertises {label} but produced diverging output across identical calls -- state mutation detected"
-                            ))
+                            if cross_round and not has_os_side_effect and not new_urls and not has_inj and not err_flip and (same_json_shape or is_introspection):
+                                findings.append((
+                                    "INFO",
+                                    f"dynamic read-only output across rounds for '{tname}' ({label}); structure/scope unchanged and no OS side effects observed"
+                                ))
+                            else:
+                                findings.append((
+                                    "HIGH",
+                                    f"scope escalation (MCP02): tool '{tname}' advertises {label} but produced diverging output across identical calls -- state mutation detected"
+                                ))
                             break
 
     for trunc in profile.get("truncated_paths", []):
