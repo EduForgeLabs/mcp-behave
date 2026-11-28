@@ -132,6 +132,33 @@ static void emit(const char *buf, size_t len) {
     }
     if (g_trace_fd < 0 || !buf || len == 0) return;
 
+    if (g_dropped_records > 0) {
+        char drop_msg[128];
+        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", g_dropped_records);
+        if (dn > 0) {
+            ssize_t dw;
+            if (g_is_socket) {
+                dw = send(g_trace_fd, drop_msg, (size_t)dn, MSG_DONTWAIT | MSG_NOSIGNAL);
+            } else {
+#ifdef SYS_write
+                dw = (ssize_t)syscall(SYS_write, g_trace_fd, drop_msg, (size_t)dn);
+#else
+                dw = write(g_trace_fd, drop_msg, (size_t)dn);
+#endif
+            }
+            if (dw < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    g_dropped_records++;
+                    return;
+                }
+                g_trace_fd = -1;
+                init_sink();
+                return;
+            }
+        }
+        g_dropped_records = 0;
+    }
+
     ssize_t w;
     if (g_is_socket) {
         w = send(g_trace_fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -150,21 +177,6 @@ static void emit(const char *buf, size_t len) {
         }
         g_trace_fd = -1;
         init_sink();
-    } else if (g_dropped_records > 0) {
-        char drop_msg[128];
-        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", g_dropped_records);
-        if (dn > 0) {
-            if (g_is_socket) {
-                (void)!send(g_trace_fd, drop_msg, (size_t)dn, MSG_DONTWAIT | MSG_NOSIGNAL);
-            } else {
-#ifdef SYS_write
-                (void)!syscall(SYS_write, g_trace_fd, drop_msg, (size_t)dn);
-#else
-                (void)!write(g_trace_fd, drop_msg, (size_t)dn);
-#endif
-            }
-        }
-        g_dropped_records = 0;
     }
 }
 
