@@ -323,6 +323,14 @@ async def run_proxy(
     stdout_writer_override: Optional[asyncio.StreamWriter] = None,
 ) -> int:
     """Run the transparent proxy event loop."""
+    if not enable_trace and enforce and fail_mode == "fail-closed":
+        print(
+            "error: --enforce with --fail-mode fail-closed requires native OS tracing and cannot be combined with --no-trace. "
+            "Remove --no-trace or pass --fail-mode fail-open.",
+            file=sys.stderr,
+        )
+        return 2
+
     loop = asyncio.get_running_loop()
     if not math.isfinite(grace_period):
         raise ValueError("grace_period must be finite")

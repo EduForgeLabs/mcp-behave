@@ -230,7 +230,7 @@ def test_wrap_m5_tool_call_blocked_under_enforce(tmp_path):
             stdin_reader_override=client_reader,
             stdout_writer_override=writer,
             enable_reverify=False,
-            enable_trace=False,
+            enable_trace=True,
         )
         await feeder
         assert exit_code == 0
@@ -392,7 +392,7 @@ def test_wrap_m5_canary_exfiltration_blocked_fail_closed(tmp_path):
             stdin_reader_override=client_reader,
             stdout_writer_override=writer,
             enable_reverify=False,
-            enable_trace=False,
+            enable_trace=True,
         )
         await feeder
         assert exit_code == 0

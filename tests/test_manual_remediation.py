@@ -214,7 +214,7 @@ while True:
     p = subprocess.run(
         [
             sys.executable, "-m", "mcp_behave.cli",
-            "wrap", "--no-trace", "--enforce", "--lockfile", str(lock_path),
+            "wrap", "--enforce", "--lockfile", str(lock_path),
             "--server", "fs", "--state-dir", str(st), "--", sys.executable, str(srv),
         ],
         input=reqs.encode(),

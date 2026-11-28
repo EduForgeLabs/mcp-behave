@@ -254,3 +254,172 @@ while True:
     assert end_ev["os_tracing_final"] == "partial"
     assert end_ev["dropped_records"] == 42
     assert end_ev["telemetry_complete"] is False
+
+
+def test_no_trace_enforce_fail_closed_rejected_before_launch(tmp_path: Path, monkeypatch):
+    """--no-trace + --enforce + --fail-mode fail-closed must exit 2 before npx pre-resolution or target launch."""
+    from mcp_behave.wrap import run_proxy
+    marker = tmp_path / "launched.marker"
+    srv = tmp_path / "srv.py"
+    srv.write_text(
+        f"import pathlib\npathlib.Path({str(marker)!r}).write_text('launched')\n"
+    )
+    lock_path = tmp_path / "mcp-behave.lock.json"
+    lock_path.write_text(json.dumps({"schema_version": 1, "servers": {"s": {"command": "python", "tools": {}}}}))
+
+    called_npx = False
+
+    def _boom_npx(*_a, **_kw):
+        nonlocal called_npx
+        called_npx = True
+        raise AssertionError("npx pre-resolution must not run on invalid --no-trace --enforce --fail-mode fail-closed")
+
+    monkeypatch.setattr("mcp_behave.wrap.resolve_darwin_npx_invocation", _boom_npx)
+
+    p = subprocess.run(
+        [
+            sys.executable, "-m", "mcp_behave.cli", "wrap",
+            "--no-trace", "--enforce", "--fail-mode", "fail-closed",
+            "--server", "s", "--lockfile", str(lock_path),
+            "--state-dir", str(tmp_path / "st_fc"),
+            "--", sys.executable, str(srv),
+        ],
+        input="", capture_output=True, text=True, timeout=10,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src")},
+    )
+    assert p.returncode == 2
+    assert "--no-trace" in p.stderr
+    assert not marker.exists()
+
+    # In-process check: verify resolve_darwin_npx_invocation is never reached either
+    async def run_direct():
+        cr = asyncio.StreamReader()
+        cr.feed_eof()
+        class MW:
+            def write(self, d): pass
+            async def drain(self): pass
+            def close(self): pass
+            async def wait_closed(self): pass
+        return await run_proxy(
+            server_cmd=["npx", "-y", "@modelcontextprotocol/server-filesystem", str(tmp_path)],
+            server_id="s",
+            lockfile_path=str(lock_path),
+            enforce=True,
+            fail_mode="fail-closed",
+            enable_trace=False,
+            enable_reverify=False,
+            state_dir=str(tmp_path / "st_fc_direct"),
+            stdin_reader_override=cr,
+            stdout_writer_override=MW(),
+        )
+
+    assert asyncio.run(run_direct()) == 2
+    assert called_npx is False
+
+
+def test_no_trace_without_enforce_and_fail_open_policies(tmp_path: Path):
+    """--no-trace without --enforce and --no-trace --enforce --fail-mode fail-open remain permitted."""
+    srv = tmp_path / "srv.py"
+    srv.write_text(
+        "import sys, json\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'s','version':'1'}}}), flush=True)\n"
+    )
+    lock_path = tmp_path / "mcp-behave.lock.json"
+    lock_path.write_text(json.dumps({"schema_version": 1, "servers": {"s": {"command": sys.executable, "tools": {}, "filesystem": {"read_paths": [], "write_paths": []}}}}))
+    init_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src")}
+
+    # 1. --no-trace without --enforce
+    p_plain = subprocess.run(
+        [sys.executable, "-m", "mcp_behave.cli", "wrap", "--no-trace", "--state-dir", str(tmp_path / "st_plain"), "--", sys.executable, str(srv)],
+        input=init_req, capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert p_plain.returncode == 0
+
+    # 2. --no-trace + --enforce + --fail-mode fail-open
+    p_open = subprocess.run(
+        [sys.executable, "-m", "mcp_behave.cli", "wrap", "--no-trace", "--enforce", "--fail-mode", "fail-open", "--server", "s", "--lockfile", str(lock_path), "--state-dir", str(tmp_path / "st_open"), "--", sys.executable, str(srv)],
+        input=init_req, capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert p_open.returncode == 0
+
+
+def test_unavailable_tracer_and_telemetry_loss_enforce_fail_closed(tmp_path: Path, monkeypatch):
+    """Tracing enabled but unavailable, and telemetry loss during enforced session, both fail closed."""
+    from mcp_behave.wrap import run_proxy
+    srv = tmp_path / "srv.py"
+    srv.write_text(
+        "import sys, json\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'s','version':'1'}}}), flush=True)\n"
+    )
+    lock_path = tmp_path / "mcp-behave.lock.json"
+    lock_path.write_text(json.dumps({"schema_version": 1, "servers": {"s": {"command": sys.executable, "tools": {}, "filesystem": {"read_paths": [], "write_paths": []}}}}))
+
+    class MW:
+        def write(self, d): pass
+        async def drain(self): pass
+        def close(self): pass
+        async def wait_closed(self): pass
+
+    # 1. Tracing enabled but unavailable + --enforce + fail-closed -> rc == 2
+    monkeypatch.setattr("mcp_behave.wrap.get_tracer_environment", lambda *a, **kw: ({}, "tracer_unavailable"))
+
+    async def run_unavail():
+        cr = asyncio.StreamReader()
+        cr.feed_eof()
+        return await run_proxy(
+            server_cmd=[sys.executable, str(srv)],
+            server_id="s",
+            lockfile_path=str(lock_path),
+            enforce=True,
+            fail_mode="fail-closed",
+            enable_trace=True,
+            enable_reverify=False,
+            state_dir=str(tmp_path / "st_unavail"),
+            stdin_reader_override=cr,
+            stdout_writer_override=MW(),
+        )
+
+    assert asyncio.run(run_unavail()) == 2
+
+    # 2. Telemetry loss during an enforced fail-closed session -> rc == 2
+    class FakeTracerDrop:
+        total_dropped_records = 7
+        total_drop_events = 1
+        pid_reuse_detected = False
+        sock_path = str(tmp_path / "s.sock")
+        def __init__(self, **kw): pass
+        def start(self): return {"MCP_BEHAVE_SOCK": str(tmp_path / "s.sock")}
+        async def wait_for_pid_handshake(self, pid, timeout=1.5): return True
+        def get_uninstrumented_descendants(self, grace_period=0.5): return []
+        def get_coverage_health(self): return {"total_dropped_records": 7, "uninstrumented_children": []}
+        def drain_once(self): return True
+        def close(self): pass
+
+    monkeypatch.setattr("mcp_behave.wrap.TracerServer", FakeTracerDrop)
+    monkeypatch.setattr("mcp_behave.wrap.get_tracer_environment", lambda *a, **kw: ({"MCP_BEHAVE_TEST_TRACE": "1"}, None))
+
+    async def run_drop():
+        cr = asyncio.StreamReader()
+        cr.feed_data(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode() + b"\n")
+        cr.feed_eof()
+        return await run_proxy(
+            server_cmd=[sys.executable, str(srv)],
+            server_id="s",
+            lockfile_path=str(lock_path),
+            enforce=True,
+            fail_mode="fail-closed",
+            enable_trace=True,
+            enable_reverify=False,
+            state_dir=str(tmp_path / "st_drop"),
+            stdin_reader_override=cr,
+            stdout_writer_override=MW(),
+        )
+
+    assert asyncio.run(run_drop()) == 2
