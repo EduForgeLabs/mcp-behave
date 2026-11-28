@@ -29,6 +29,7 @@ from .events import (
     KIND_SANDBOX_STATUS,
     KIND_SESSION_END,
     KIND_SESSION_START,
+    KIND_TELEMETRY_DROP,
     SEVERITY_HIGH,
 )
 from .identity import resolve_package_identity
@@ -361,6 +362,21 @@ async def run_proxy(
     shutting_down = False
     grace_deadline = None
     exit_code = 137
+    stop_event = asyncio.Event()
+    enforcement_failed = False
+    enforcement_fail_reason: Optional[str] = None
+
+    def _trigger_fail_closed(reason: str) -> None:
+        nonlocal enforcement_failed, enforcement_fail_reason
+        if not enforcement_failed:
+            enforcement_failed = True
+            enforcement_fail_reason = reason
+            print(
+                f"error: --enforce with --fail-mode fail-closed detected tracing coverage failure ({reason}); "
+                "halting request forwarding.",
+                file=sys.stderr,
+            )
+        stop_event.set()
 
     def start_task(coro):
         task = asyncio.create_task(coro)
@@ -584,6 +600,12 @@ async def run_proxy(
                     bus.publish_sync(v)
                     telemetry.record(v)
                     monitor._emit_alert(v)
+                if enforce and fail_mode == "fail-closed" and enable_trace:
+                    evt_payload = evt.payload or {}
+                    if evt.kind == KIND_TELEMETRY_DROP or (
+                        evt.kind == "blind_spot" and evt_payload.get("status") == "uninstrumented_child"
+                    ):
+                        _trigger_fail_closed(str(evt_payload.get("reason") or evt.event))
 
             resolved_binary, _ = resolve_server_executable(sandboxed_cmd[0])
             npx_meta: Optional[Dict[str, Any]] = None
@@ -631,8 +653,6 @@ async def run_proxy(
             else:
                 tracing_status = "disabled"
                 tracing_reason = "disabled_by_config"
-
-            stop_event = asyncio.Event()
 
             def handle_signal(sig):
                 nonlocal sig_received
@@ -793,98 +813,102 @@ async def run_proxy(
             await bus.publish(os_event)
             telemetry.record(os_event)
 
-            # Connect client stdin / stdout pipes
-            if stdin_reader_override:
-                client_reader = stdin_reader_override
-            else:
-                import io
-                import stat
-                client_reader = asyncio.StreamReader()
-                st = None
-                stdin_fd = None
-                try:
-                    stdin_fd = sys.stdin.buffer.fileno()
-                    st = os.fstat(stdin_fd)
-                except (io.UnsupportedOperation, AttributeError):
-                    st = None
-                except (OSError, ValueError) as exc:
-                    _incomplete("client stdin", exc)
-                    client_reader.feed_eof()
-                    st = "eof"
+            if enforce and fail_mode == "fail-closed" and enable_trace and tracing_status != "active":
+                _trigger_fail_closed(tracing_reason or "startup_tracing_not_active")
 
-                if st == "eof":
-                    pass
-                elif st is not None and stat.S_ISREG(st.st_mode):
-                    async def _pump_regular_stdin() -> None:
-                        try:
-                            while not stop_event.is_set():
-                                chunk = await asyncio.to_thread(os.read, stdin_fd, 65536)
-                                if not chunk:
-                                    break
-                                client_reader.feed_data(chunk)
-                        except OSError as exc:
-                            _incomplete("client stdin", exc)
-                        finally:
-                            client_reader.feed_eof()
-                    start_task(_pump_regular_stdin())
-                elif st is not None and stat.S_ISCHR(st.st_mode) and not os.isatty(stdin_fd):
-                    # Non-tty character devices (notably /dev/null on macOS kqueue)
-                    # cannot be registered with loop.connect_read_pipe; treat as immediate EOF.
-                    client_reader.feed_eof()
+            if not enforcement_failed:
+                # Connect client stdin / stdout pipes
+                if stdin_reader_override:
+                    client_reader = stdin_reader_override
                 else:
-                    reader_proto = asyncio.StreamReaderProtocol(client_reader)
+                    import io
+                    import stat
+                    client_reader = asyncio.StreamReader()
+                    st = None
+                    stdin_fd = None
                     try:
-                        read_transport, _ = await loop.connect_read_pipe(
-                            lambda: reader_proto, sys.stdin.buffer
-                        )
+                        stdin_fd = sys.stdin.buffer.fileno()
+                        st = os.fstat(stdin_fd)
+                    except (io.UnsupportedOperation, AttributeError):
+                        st = None
                     except (OSError, ValueError) as exc:
                         _incomplete("client stdin", exc)
                         client_reader.feed_eof()
+                        st = "eof"
 
-            if stdout_writer_override:
-                client_writer = stdout_writer_override
-            else:
-                w_transport, w_protocol = await loop.connect_write_pipe(
-                    _ClientOutputProtocol, sys.stdout.buffer
-                )
-                client_writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
+                    if st == "eof":
+                        pass
+                    elif st is not None and stat.S_ISREG(st.st_mode):
+                        async def _pump_regular_stdin() -> None:
+                            try:
+                                while not stop_event.is_set():
+                                    chunk = await asyncio.to_thread(os.read, stdin_fd, 65536)
+                                    if not chunk:
+                                        break
+                                    client_reader.feed_data(chunk)
+                            except OSError as exc:
+                                _incomplete("client stdin", exc)
+                            finally:
+                                client_reader.feed_eof()
+                        start_task(_pump_regular_stdin())
+                    elif st is not None and stat.S_ISCHR(st.st_mode) and not os.isatty(stdin_fd):
+                        # Non-tty character devices (notably /dev/null on macOS kqueue)
+                        # cannot be registered with loop.connect_read_pipe; treat as immediate EOF.
+                        client_reader.feed_eof()
+                    else:
+                        reader_proto = asyncio.StreamReaderProtocol(client_reader)
+                        try:
+                            read_transport, _ = await loop.connect_read_pipe(
+                                lambda: reader_proto, sys.stdin.buffer
+                            )
+                        except (OSError, ValueError) as exc:
+                            _incomplete("client stdin", exc)
+                            client_reader.feed_eof()
 
-            writer_task = start_task(child_stdin_writer(stdin_queue, child_proc.stdin))
-            c2s_task = start_task(client_to_server_pump(
-                client_reader, stdin_queue, monitor, stop_event,
-                enforcer=enforcer, client_writer=client_writer,
-            ))
-            s2c_task = start_task(server_to_client_pump(
-                child_proc.stdout, client_writer, monitor, stop_event, enforcer=enforcer,
-            ))
-            start_task(wait_for_root_exit(child_proc))
-            signal_task = start_task(stop_event.wait())
+                if stdout_writer_override:
+                    client_writer = stdout_writer_override
+                else:
+                    w_transport, w_protocol = await loop.connect_write_pipe(
+                        _ClientOutputProtocol, sys.stdout.buffer
+                    )
+                    client_writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
 
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            check_results(done)
-            if c2s_task in done and not stop_event.is_set():
-                # FIFO sentinel bounds both draining queued bytes and stopping the writer.
-                stdin_queue.put_nowait(None)
-                done, _ = await asyncio.wait(
-                    [writer_task, signal_task], timeout=STDIN_FLUSH_TIMEOUT,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    _incomplete("child stdin flush", "deadline expired")
+                writer_task = start_task(child_stdin_writer(stdin_queue, child_proc.stdin))
+                c2s_task = start_task(client_to_server_pump(
+                    client_reader, stdin_queue, monitor, stop_event,
+                    enforcer=enforcer, client_writer=client_writer,
+                ))
+                s2c_task = start_task(server_to_client_pump(
+                    child_proc.stdout, client_writer, monitor, stop_event, enforcer=enforcer,
+                ))
+                start_task(wait_for_root_exit(child_proc))
+                signal_task = start_task(stop_event.wait())
+
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 check_results(done)
-                if child_proc.stdin is not None:
-                    _close("child stdin", child_proc.stdin.close)
+                if c2s_task in done and not stop_event.is_set():
+                    # FIFO sentinel bounds both draining queued bytes and stopping the writer.
+                    stdin_queue.put_nowait(None)
+                    done, _ = await asyncio.wait(
+                        [writer_task, signal_task], timeout=STDIN_FLUSH_TIMEOUT,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        _incomplete("child stdin flush", "deadline expired")
+                    check_results(done)
+                    if child_proc.stdin is not None:
+                        _close("child stdin", child_proc.stdin.close)
 
-            # Preserve a bounded opportunity to relay responses after EOF or root exit.
-            grace_deadline = loop.time() + grace_period
-            if not s2c_task.done() and sig_received is None:
-                done, _ = await asyncio.wait(
-                    [s2c_task, signal_task], timeout=grace_period,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    _incomplete("child stdout flush", "deadline expired")
-            check_results({task for task in tasks if task.done()})
+                # Preserve a bounded opportunity to relay responses after EOF or root exit.
+                grace_deadline = loop.time() + grace_period
+                if not s2c_task.done() and sig_received is None:
+                    done, _ = await asyncio.wait(
+                        [s2c_task, signal_task], timeout=grace_period,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        _incomplete("child stdout flush", "deadline expired")
+                check_results({task for task in tasks if task.done()})
 
         finally:
             failure = sys.exc_info()[1]
@@ -926,13 +950,16 @@ async def run_proxy(
                 )
                 bus.publish_sync(partial_evt)
                 telemetry.record(partial_evt)
-                if enforce and fail_mode == "fail-closed" and dropped_total > 0:
-                    print(
-                        f"error: --enforce with --fail-mode fail-closed detected native telemetry loss "
-                        f"({dropped_total} dropped record(s)); coverage cannot be verified complete.",
-                        file=sys.stderr,
-                    )
-                    exit_code = exit_code or 2
+                if enforce and fail_mode == "fail-closed" and enable_trace and (
+                    dropped_total > 0 or uninstrumented or tracing_status != "active" or enforcement_failed
+                ):
+                    if not enforcement_failed:
+                        reason = (
+                            "descendant_uninstrumented"
+                            if uninstrumented
+                            else ("native_telemetry_loss" if dropped_total > 0 else (tracing_reason or "tracing_not_active"))
+                        )
+                        _trigger_fail_closed(reason)
             for u_pid, u_path in uninstrumented:
                 b_evt = BehavioralEvent(
                     event="blind_spot",
@@ -977,6 +1004,9 @@ async def run_proxy(
                 snapshot,
                 approved_state=approved_state,
             )
+
+        if enforcement_failed:
+            exit_code = 2
 
         # Emit session end event
         end_event = BehavioralEvent(
