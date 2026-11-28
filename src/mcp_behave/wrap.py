@@ -36,6 +36,7 @@ from .launcher import (
     derive_server_id,
     get_tracer_environment,
     prepare_sandbox_command,
+    resolve_darwin_npx_invocation,
     resolve_server_executable,
     resolve_shebang_invocation,
     spawn_child_server,
@@ -577,11 +578,22 @@ async def run_proxy(
                     monitor._emit_alert(v)
 
             resolved_binary, _ = resolve_server_executable(sandboxed_cmd[0])
-            effective_cmd, unwrap_reason = (
-                resolve_shebang_invocation(resolved_binary, list(sandboxed_cmd[1:]), dict(os.environ))
-                if enable_trace
-                else (sandboxed_cmd, None)
-            )
+            npx_meta: Optional[Dict[str, Any]] = None
+            effective_cmd = sandboxed_cmd
+            unwrap_reason: Optional[str] = None
+            spawn_cmd = sandboxed_cmd
+            if enable_trace:
+                npx_eff, npx_meta = resolve_darwin_npx_invocation(
+                    resolved_binary, list(sandboxed_cmd[1:]), dict(os.environ)
+                )
+                if npx_eff is not None:
+                    effective_cmd = npx_eff
+                    spawn_cmd = npx_eff
+                    unwrap_reason = "darwin_npx_adapter"
+                else:
+                    effective_cmd, unwrap_reason = resolve_shebang_invocation(
+                        resolved_binary, list(sandboxed_cmd[1:]), dict(os.environ)
+                    )
             trace_target_binary = effective_cmd[0] if effective_cmd else resolved_binary
 
             if enable_trace:
@@ -646,7 +658,7 @@ async def run_proxy(
 
             # Spawn child server process in its own process group with tracer environment
             spawn_task = asyncio.create_task(spawn_child_server(
-                sandboxed_cmd, env=tracer_child_env, augment_path=augment_path, unwrap_shebang=enable_trace
+                spawn_cmd, env=tracer_child_env, augment_path=augment_path, unwrap_shebang=enable_trace
             ))
             child_proc, resolved_cmd0, resolved_sha256 = await asyncio.shield(spawn_task)
 
@@ -729,6 +741,7 @@ async def run_proxy(
                     "resolved_command": resolved_cmd0,
                     "effective_command": effective_cmd,
                     "unwrap_reason": unwrap_reason,
+                    "npx_pre_resolution": npx_meta,
                     "resolved_command_sha256": resolved_sha256,
                     "augmented_path": augment_path,
                     "package_identity": live_identity,
@@ -879,10 +892,14 @@ async def run_proxy(
                 if child_proc is not None and child_proc.returncode is not None:
                     exit_code = child_proc.returncode
 
-        # Check for uninstrumented descendant processes (Item 5 & D1b)
+        # Check for uninstrumented descendant processes or telemetry loss (Item 5, D1b, Mandatory Telemetry Fix)
+        dropped_total = 0
         if tracer_server:
             uninstrumented = tracer_server.get_uninstrumented_descendants(grace_period=0.5)
-            if uninstrumented and tracing_status == "active":
+            dropped_total = getattr(tracer_server, "total_dropped_records", 0)
+            if tracing_status == "active" and (uninstrumented or dropped_total > 0):
+                partial_reason = "descendant_uninstrumented" if uninstrumented else "telemetry_loss_possible_uninstrumented_descendant"
+                tracing_status = "partial"
                 partial_evt = BehavioralEvent(
                     event="os_tracing_status",
                     session_id=session_id,
@@ -893,13 +910,21 @@ async def run_proxy(
                     evidence_tier="observed",
                     payload={
                         "status": "partial",
-                        "reason": "descendant_uninstrumented",
+                        "reason": partial_reason,
                         "backend": "interposition",
                         "uninstrumented_pids": [u_pid for u_pid, _ in uninstrumented],
+                        "dropped_records": dropped_total,
                     },
                 )
                 bus.publish_sync(partial_evt)
                 telemetry.record(partial_evt)
+                if enforce and fail_mode == "fail-closed" and dropped_total > 0:
+                    print(
+                        f"error: --enforce with --fail-mode fail-closed detected native telemetry loss "
+                        f"({dropped_total} dropped record(s)); coverage cannot be verified complete.",
+                        file=sys.stderr,
+                    )
+                    exit_code = exit_code or 2
             for u_pid, u_path in uninstrumented:
                 b_evt = BehavioralEvent(
                     event="blind_spot",
@@ -957,6 +982,9 @@ async def run_proxy(
             payload={
                 "exit_code": exit_code,
                 "sig": sig_received,
+                "os_tracing_final": tracing_status,
+                "dropped_records": dropped_total,
+                "telemetry_complete": False,
             },
         )
         await bus.publish(end_event)

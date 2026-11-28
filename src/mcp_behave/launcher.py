@@ -235,6 +235,159 @@ def _inspect_shebang_interpreter(script_path: str, env: Dict[str, str]) -> Optio
     return parts[0]
 
 
+def resolve_darwin_npx_invocation(
+    resolved_binary: str,
+    argv_rest: List[str],
+    child_env: Dict[str, str],
+) -> Tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
+    """Narrowly scoped Darwin npx launch adapter (Option A).
+
+    Delegates package, version, and `bin` metadata resolution to `npx` itself via
+    `npx ... -p <pkg> -c 'node -e ...'`, then launches the resolved non-SIP Node/binary
+    entrypoint directly so DYLD_INSERT_LIBRARIES is not stripped by `/bin/sh` or
+    `/usr/bin/env`. Returns (effective_cmd, metadata) or (None, metadata_if_attempted).
+    """
+    import json
+    import subprocess
+    if sys.platform != "darwin":
+        return None, None
+    bname = Path(resolved_binary).name
+    if bname not in ("npx", "npx-cli.js"):
+        return None, None
+
+    # Parse supported npx flags strictly; never guess or evaluate shell expressions
+    npx_flags: List[str] = []
+    pkg_spec: Optional[str] = None
+    explicit_bin: Optional[str] = None
+    server_args: List[str] = []
+
+    i = 0
+    safe_bool_flags = {"-y", "--yes", "-q", "--quiet", "--no", "--no-install", "--prefer-offline", "--offline"}
+    unsupported_flags = {"-c", "--call", "--shell", "-w", "--workspace", "--workspaces", "--"}
+    while i < len(argv_rest):
+        tok = argv_rest[i]
+        if tok in unsupported_flags or tok.startswith("--shell="):
+            return None, {"status": "skipped_unsupported_flag", "flag": tok, "unmonitored_install": False}
+        if tok in safe_bool_flags:
+            npx_flags.append(tok)
+            i += 1
+            continue
+        if tok in ("-p", "--package"):
+            if pkg_spec is not None or i + 1 >= len(argv_rest):
+                return None, {"status": "skipped_ambiguous_package_flag", "unmonitored_install": False}
+            pkg_spec = argv_rest[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--package="):
+            if pkg_spec is not None:
+                return None, {"status": "skipped_ambiguous_package_flag", "unmonitored_install": False}
+            pkg_spec = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return None, {"status": "skipped_unsupported_flag", "flag": tok, "unmonitored_install": False}
+        # First positional argument
+        if pkg_spec is None:
+            pkg_spec = tok
+        else:
+            explicit_bin = tok
+        server_args = list(argv_rest[i + 1:])
+        break
+
+    if not pkg_spec:
+        return None, {"status": "skipped_no_package", "unmonitored_install": False}
+
+    # Ensure non-interactive resolution when user passed -y/--yes or resolve via npx -p
+    probe_js = (
+        'const fs=require("fs"),p=require("path");'
+        'const d=process.env.PATH.split(p.delimiter)[0];'
+        'const bins=fs.existsSync(d)?fs.readdirSync(d).filter(f=>!f.startsWith(".")):[];'
+        'console.log(JSON.stringify({binDir:d,bins:bins.map(b=>({name:b,real:fs.realpathSync(p.join(d,b))}))}))'
+    )
+    # Use node + resolved_binary if resolved_binary is npx script, to avoid /usr/bin/env
+    npx_base_cmd, _ = resolve_shebang_invocation(resolved_binary, [], child_env)
+    probe_cmd = npx_base_cmd + [f for f in npx_flags if f != "--no" and f != "--no-install"]
+    if "--no" in npx_flags or "--no-install" in npx_flags:
+        probe_cmd += [f for f in npx_flags if f in ("--no", "--no-install")]
+    probe_cmd += ["-p", pkg_spec, "-c", f"node -e {json.dumps(probe_js)}"]
+
+    try:
+        proc = subprocess.run(
+            probe_cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=child_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, {"status": "resolution_failed", "error": str(exc), "requested_pkg": pkg_spec, "unmonitored_install": True}
+
+    if proc.returncode != 0:
+        return None, {
+            "status": "resolution_failed",
+            "returncode": proc.returncode,
+            "requested_pkg": pkg_spec,
+            "unmonitored_install": True,
+        }
+
+    parsed = None
+    for line in reversed(proc.stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and '"bins"' in s:
+            try:
+                parsed = json.loads(s)
+                break
+            except json.JSONDecodeError:
+                pass
+    if not parsed or not parsed.get("bins"):
+        return None, {"status": "resolution_empty", "requested_pkg": pkg_spec, "unmonitored_install": True}
+
+    bins = parsed["bins"]
+    selected = None
+    if explicit_bin:
+        for b in bins:
+            if b["name"] == explicit_bin:
+                selected = b
+                break
+    elif len(bins) == 1:
+        selected = bins[0]
+    else:
+        # Derive unscoped package name (e.g. @scope/pkg@1.2.3 -> pkg)
+        base_pkg = pkg_spec.lstrip("@").split("/")[-1].split("@")[0]
+        for b in bins:
+            if b["name"] == base_pkg:
+                selected = b
+                break
+
+    if not selected:
+        return None, {
+            "status": "ambiguous_bin",
+            "requested_pkg": pkg_spec,
+            "available_bins": [b["name"] for b in bins],
+            "unmonitored_install": True,
+        }
+
+    real_bin = selected["real"]
+    if not os.path.isfile(real_bin):
+        return None, {"status": "missing_resolved_bin", "resolved_bin": real_bin, "unmonitored_install": True}
+
+    # Check if resolved bin is a Node/JS entry or shebang script
+    eff_cmd, _ = resolve_shebang_invocation(real_bin, server_args, child_env)
+    if eff_cmd[0] == real_bin and real_bin.endswith((".js", ".mjs", ".cjs")):
+        node_bin, _ = resolve_server_executable("node", child_env)
+        if os.path.isabs(node_bin) and os.path.isfile(node_bin):
+            eff_cmd = [node_bin, real_bin] + server_args
+
+    return eff_cmd, {
+        "status": "resolved",
+        "unmonitored_install": True,
+        "requested_pkg": pkg_spec,
+        "bin_name": selected["name"],
+        "resolved_bin": real_bin,
+        "effective_entry": eff_cmd[0],
+    }
+
+
 def resolve_shebang_invocation(
     resolved_binary: str,
     argv_rest: List[str],

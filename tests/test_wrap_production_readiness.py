@@ -127,3 +127,130 @@ def test_d4_sip_restricted_detection_and_enforce_fail_closed(tmp_path: Path):
     assert p.returncode == 0
     assert "sip_restricted" in p.stderr
     assert "launcher_dylib_handshake_timeout" not in p.stderr
+
+
+def test_d1_darwin_npx_adapter_delegates_and_handles_edge_cases(tmp_path: Path, monkeypatch):
+    """Option A: npx adapter delegates to npx -p -c, handles scoped/versioned/different-bin pkgs and unsupported flags."""
+    if sys.platform != "darwin":
+        pytest.skip("Darwin-only npx adapter test")
+
+    # 1. Unsupported flags (-c, --shell, -w) must NOT rewrite
+    for bad_args in (["-c", "echo hi"], ["--shell=/bin/zsh", "pkg"], ["-w", "ws", "pkg"]):
+        eff, meta = launcher_mod.resolve_darwin_npx_invocation("/opt/homebrew/bin/npx", bad_args, dict(os.environ))
+        assert eff is None
+        assert meta["status"] == "skipped_unsupported_flag"
+
+    # 2. Scoped versioned package with different bin name (via mocked npx subprocess output)
+    fake_bin = tmp_path / "custom-cli.js"
+    fake_bin.write_text("#!/usr/bin/env node\nconsole.log('ok');\n")
+    fake_bin.chmod(0o755)
+    fake_node = tmp_path / "node"
+    fake_node.write_text("#!/bin/sh\n")
+    fake_node.chmod(0o755)
+
+    monkeypatch.setattr(launcher_mod, "resolve_shebang_invocation", lambda b, a, e: ([b] + a, None))
+    orig_resolve_exe = launcher_mod.resolve_server_executable
+
+    def fake_resolve_exe(cmd, env=None):
+        if cmd == "node":
+            return str(fake_node), None
+        return orig_resolve_exe(cmd, env)
+
+    monkeypatch.setattr(launcher_mod, "resolve_server_executable", fake_resolve_exe)
+
+    class FakeProc:
+        returncode = 0
+        stdout = json.dumps({
+            "binDir": str(tmp_path),
+            "bins": [{"name": "mcp-server-filesystem", "real": str(fake_bin)}],
+        }) + "\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: FakeProc())
+    eff, meta = launcher_mod.resolve_darwin_npx_invocation(
+        "/opt/homebrew/bin/npx",
+        ["-y", "@modelcontextprotocol/server-filesystem@2.4.1", "/tmp/fix"],
+        dict(os.environ),
+    )
+    assert eff == [str(fake_node), str(fake_bin), "/tmp/fix"]
+    assert meta["status"] == "resolved"
+    assert meta["unmonitored_install"] is True
+    assert meta["requested_pkg"] == "@modelcontextprotocol/server-filesystem@2.4.1"
+    assert meta["bin_name"] == "mcp-server-filesystem"
+
+
+def test_mandatory_telemetry_loss_downgrades_active_to_partial(tmp_path: Path, monkeypatch):
+    """Recorded telemetry drops must downgrade os_tracing from active to partial and persist in session_end."""
+    from mcp_behave.wrap import run_proxy
+
+    srv = tmp_path / "srv.py"
+    srv.write_text('''
+import json, sys
+while True:
+    l = sys.stdin.readline()
+    if not l: break
+    m = json.loads(l)
+    if m.get("method") == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "s", "version": "1"}}}) + "\\n")
+        sys.stdout.flush()
+''')
+
+    class FakeTracer:
+        sock_path = str(tmp_path / "t.sock")
+        last_drain_error = None
+        total_dropped_records = 42
+        total_drop_events = 3
+
+        def __init__(self, **kw):
+            self._stopped = False
+
+        def start(self):
+            return {}
+
+        async def wait_for_pid_handshake(self, pid, timeout=1.5):
+            return True
+
+        def get_uninstrumented_descendants(self, grace_period=0.5):
+            return []
+
+        def drain_once(self):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mcp_behave.wrap.TracerServer", FakeTracer)
+    monkeypatch.setattr("mcp_behave.wrap.get_tracer_environment", lambda *a, **kw: ({"MCP_BEHAVE_TEST_TRACE": "1"}, None))
+
+    async def run():
+        cr = asyncio.StreamReader()
+        cr.feed_data(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode() + b"\n")
+        cr.feed_eof()
+
+        class MW:
+            def write(self, d): pass
+            async def drain(self): pass
+            def close(self): pass
+            async def wait_closed(self): pass
+
+        return await run_proxy(
+            server_cmd=[sys.executable, str(srv)],
+            server_id="s",
+            state_dir=str(tmp_path / "st"),
+            stdin_reader_override=cr,
+            stdout_writer_override=MW(),
+            enable_reverify=False,
+            enable_trace=True,
+        )
+
+    rc = asyncio.run(run())
+    assert rc == 0
+    j = list((tmp_path / "st" / "sessions").glob("*.jsonl"))[0]
+    evs = [json.loads(ln) for ln in j.read_text().splitlines() if ln.strip()]
+    os_evs = [e["payload"] for e in evs if e.get("kind") == "os_tracing"]
+    assert os_evs[-1]["status"] == "partial"
+    assert os_evs[-1]["reason"] == "telemetry_loss_possible_uninstrumented_descendant"
+    assert os_evs[-1]["dropped_records"] == 42
+    end_ev = [e["payload"] for e in evs if e.get("kind") == "session_end"][0]
+    assert end_ev["os_tracing_final"] == "partial"
+    assert end_ev["dropped_records"] == 42
+    assert end_ev["telemetry_complete"] is False

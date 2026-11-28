@@ -53,6 +53,8 @@ class TracerServer:
         self.evicted_pid_count: int = 0
         self.pid_reuse_detected: bool = False
         self._last_coverage_warn_ts: Optional[float] = None
+        self.total_dropped_records: int = 0
+        self.total_drop_events: int = 0
 
         # Strictly limit socket path to /tmp to prevent exceeding Darwin's 104-byte sun_path limit
         short_id = session_id.replace("-", "")[:8]
@@ -372,6 +374,8 @@ class TracerServer:
             if s.startswith("! DROPPED "):
                 count_str = s[10:].strip()
                 count = int(count_str) if count_str.isdigit() else 1
+                self.total_drop_events += 1
+                self.total_dropped_records += count
                 evt = BehavioralEvent(
                     event="telemetry_drop",
                     session_id=self.session_id,
