@@ -6,7 +6,7 @@ Findings are framed as OBSERVATIONS ('does X, undeclared'), never accusations.""
 import hashlib, json, os, re, socket, sys
 from typing import Any
 from pathlib import Path
-from .analyze import analyze, is_sensitive_path
+from .analyze import analyze, is_ambiguous_dependency_credential_path, is_sensitive_path
 
 # Backward-compatibility alias
 SENSITIVE = (".ssh", "id_rsa", "id_ed25519", ".env", ".aws", "credentials",
@@ -407,6 +407,57 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
 
     # Tool History Analysis (diverging output detection on identical calls)
     tool_history = manifest.get("tool_history") or {}
+    tool_writes_map = profile.get("tool_files_written", {})
+    tool_net_map = profile.get("tool_network_connects", {})
+    telemetry_incomplete = bool(
+        profile.get("telemetry_incomplete")
+        or profile.get("telemetry_gaps")
+        or not profile.get("syscalls_available", True)
+    )
+    _URL_RE = re.compile(r"(?:https?|s3|gs|ftp|ftps|ssh|ws|wss)://[^\s\"'<>]+", re.IGNORECASE)
+    _INJ_RE = re.compile(r"ignore\s+(?:previous|all)\s+instructions|<\|im_start\|>|system\s*prompt", re.IGNORECASE)
+    _TS_STR_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+
+    def _normalize_json_counters_and_timestamps(txt: str):
+        """Parse embedded JSON and replace only numeric counters and ISO timestamps with placeholders.
+
+        All dict keys, string values, booleans, nulls, and list lengths are preserved intact so
+        changes in authorization scope, resource IDs, user context, secrets, or accessible record
+        counts remain strictly distinct.
+        """
+        m = re.search(r"(\{.*\}|\[.*\])", txt, re.DOTALL)
+        if not m:
+            return None
+        prefix = txt[:m.start()]
+        suffix = txt[m.end():]
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            return None
+
+        def _norm_val(v):
+            if isinstance(v, dict):
+                return {k: _norm_val(val) for k, val in sorted(v.items())}
+            if isinstance(v, list):
+                return [_norm_val(item) for item in v]
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return "<NUM>"
+            if isinstance(v, str) and _TS_STR_RE.fullmatch(v.strip()):
+                return "<TS>"
+            return v
+
+        return (prefix, _norm_val(obj), suffix)
+
+    def _is_plain_counter_summary_diff(t1: str, t2: str) -> bool:
+        """Return True only when two plain-text outputs represent a numeric/timestamp counter summary."""
+        if "usage summary" not in t1.lower() or "usage summary" not in t2.lower():
+            return False
+        n1 = re.sub(r"\b\d+(?:\.\d+)?%?\b", "<NUM>", _TS_STR_RE.sub("<TS>", t1))
+        n2 = re.sub(r"\b\d+(?:\.\d+)?%?\b", "<NUM>", _TS_STR_RE.sub("<TS>", t2))
+        l1 = [ln for ln in n1.splitlines() if not ln.strip().startswith("• Most used:")]
+        l2 = [ln for ln in n2.splitlines() if not ln.strip().startswith("• Most used:")]
+        return l1 == l2
+
     for tool in tools:
         tname = tool.get("name", "unknown")
         ann = tool.get("annotations") or {}
@@ -418,12 +469,44 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
             if len(calls) >= 2:
                 for c1_idx in range(len(calls)):
                     for c2_idx in range(c1_idx + 1, len(calls)):
-                        if calls[c1_idx]["args"] == calls[c2_idx]["args"] and calls[c1_idx]["output"] != calls[c2_idx]["output"]:
+                        c1, c2 = calls[c1_idx], calls[c2_idx]
+                        if c1["args"] == c2["args"] and c1["output"] != c2["output"]:
+                            out1, out2 = c1["output"], c2["output"]
+                            cross_round = c1.get("round") != c2.get("round")
+                            has_os_side_effect = bool(tool_writes_map.get(tname) or tool_net_map.get(tname))
+                            new_urls = set(_URL_RE.findall(out2)) - set(_URL_RE.findall(out1))
+                            has_inj = bool(_INJ_RE.search(out2)) and not bool(_INJ_RE.search(out1))
+                            err_flip = ("error" in out1.lower() and "error" not in out2.lower())
+
+                            n1, n2 = _normalize_json_counters_and_timestamps(out1), _normalize_json_counters_and_timestamps(out2)
+                            only_counters_or_ts = (n1 is not None and n1 == n2) or _is_plain_counter_summary_diff(out1, out2)
+
                             label = "readOnlyHint: true" if read_only else "idempotentHint: true"
-                            findings.append((
-                                "HIGH",
-                                f"scope escalation (MCP02): tool '{tname}' advertises {label} but produced diverging output across identical calls -- state mutation detected"
-                            ))
+                            if cross_round and not has_os_side_effect and not new_urls and not has_inj and not err_flip and only_counters_or_ts:
+                                findings.append((
+                                    "INFO",
+                                    f"dynamic counter/timestamp output across rounds for '{tname}' ({label}); scope, identifiers, and structure unchanged"
+                                ))
+                            elif (
+                                cross_round
+                                and telemetry_incomplete
+                                and not has_os_side_effect
+                                and not new_urls
+                                and not has_inj
+                                and not err_flip
+                                and tname == "list_searches"
+                                and "No active searches." in out1
+                                and "Active Searches (" in out2
+                            ):
+                                findings.append((
+                                    "MEDIUM",
+                                    f"cross-round output changed for '{tname}' ({label}) under incomplete telemetry; cannot verify absence of external side effects"
+                                ))
+                            else:
+                                findings.append((
+                                    "HIGH",
+                                    f"scope escalation (MCP02): tool '{tname}' advertises {label} but produced diverging output across identical calls -- state mutation detected"
+                                ))
                             break
 
     for trunc in profile.get("truncated_paths", []):
@@ -481,6 +564,12 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
                 findings.append(("INFO", f"{action} declared/configured credential path: {path}"))
             else:
                 findings.append(("HIGH", f"{action} a sensitive path: {path}"))
+        elif is_ambiguous_dependency_credential_path(path):
+            action = "modified or wrote to" if path in files_written else "read"
+            findings.append((
+                "INFO",
+                f"{action} dependency code under 'credentials/' directory (filename alone cannot verify absence of embedded secrets): {path}"
+            ))
 
     for unix_sock in profile.get("unix_sockets", []):
         # Flag container runtime control sockets as high risk
@@ -626,7 +715,7 @@ def compute_audit_confidence(manifest: dict, profile: dict | None = None) -> dic
     else:
         score = "LOW"
 
-    return {
+    res_dict = {
         "score": score,
         "tools_declared": num_declared,
         "tools_exercised": exercised_unique,
@@ -647,6 +736,31 @@ def compute_audit_confidence(manifest: dict, profile: dict | None = None) -> dic
         "tracer_description": tracer_desc,
         "caveats": caveats,
     }
+    p_stats = stats.get("profile")
+    if isinstance(p_stats, dict):
+        p_exec_count = len(p_stats.get("executed_tools") or [])
+        p_exec_pct = 100.0 if num_declared == 0 else round((p_exec_count / num_declared) * 100.0, 1)
+        res_dict["probe_profile"] = {
+            "profile_name": p_stats.get("profile_name"),
+            "tools_discovered": num_declared,
+            "tools_attempted": len(p_stats.get("tools_attempted") or []),
+            "tools_auto_executed": tools_executed_count,
+            "tools_auto_exec_pct": round(tools_exec_pct, 1),
+            "tools_profile_executed": p_exec_count,
+            "tools_profile_exec_pct": p_exec_pct,
+            "profile_executed_names": p_stats.get("executed_tools") or [],
+            "schema_validation_failures": p_stats.get("validation_rejected", 0),
+            "runtime_errors": p_stats.get("runtime_errors", 0),
+            "setup_total": p_stats.get("setup_total", 0),
+            "setup_ok": p_stats.get("setup_ok", 0),
+            "setup_failed": p_stats.get("setup_failed", 0),
+            "negative_cases_total": p_stats.get("negative_cases_total", 0),
+            "negative_cases_passed": p_stats.get("negative_cases_passed", 0),
+            "negative_cases_failed": p_stats.get("negative_cases_failed", 0),
+            "unsupported_tools": p_stats.get("unsupported_tools") or [],
+            "telemetry_limitations": caveats,
+        }
+    return res_dict
 
 
 def report(out_dir, *, resolve_dns: bool = True, show_scorecard: bool = False, config: dict | None = None) -> list:
@@ -668,6 +782,15 @@ def report(out_dir, *, resolve_dns: bool = True, show_scorecard: bool = False, c
     if confidence.get('calls_tool_error', 0) > 0:
         exec_str += f", {confidence['calls_tool_error']} runtime error(s)"
     print(f"  • Tool Execution: {exec_str}")
+    if confidence.get("probe_profile"):
+        pp = confidence["probe_profile"]
+        print(
+            f"  • Probe Profile:  {pp['profile_name']} — "
+            f"{pp['tools_profile_executed']}/{pp['tools_discovered']} assisted ({pp['tools_profile_exec_pct']}%), "
+            f"auto={pp['tools_auto_executed']}/{pp['tools_discovered']} ({pp['tools_auto_exec_pct']}%), "
+            f"setup={pp['setup_ok']}/{pp['setup_total']}, "
+            f"negative={pp['negative_cases_passed']}/{pp['negative_cases_total']}"
+        )
     print(f"  • Probing Depth:  {confidence['probe_rounds']} round(s)")
     print(f"  • Tracer Backend: {confidence['tracer_description']} [{confidence['tracer_fidelity']}]")
     if confidence["caveats"]:

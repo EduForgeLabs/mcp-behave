@@ -72,8 +72,25 @@ def is_sensitive_path(path: str) -> tuple[bool, str]:
             return True, part
 
     # Credentials files: credentials, credentials.json, credentials.yaml, credentials.ini
-    for part in parts:
-        if part in ("credentials", "credentials.json", "credentials.yaml", "credentials.ini", "credentials.xml"):
+    # An exact leaf filename always matches; an intermediate "credentials" directory matches
+    # unless it is inside an installed dependency package directory (node_modules, site-packages,
+    # dist-packages) AND the leaf is a standard code-module file (not credentials.*).
+    _CODE_MODULE_SUFFIXES = (
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx",
+        ".py", ".pyc", ".pyo", ".pyi", ".map", ".d.ts",
+    )
+    _PKG_CONTAINER_DIRS = ("node_modules", "site-packages", "dist-packages")
+    leaf_part = parts[-1] if parts else ""
+    if leaf_part in ("credentials", "credentials.json", "credentials.yaml", "credentials.ini", "credentials.xml"):
+        return True, leaf_part
+    in_dep_pkg = any(pkg in parts[:-1] for pkg in _PKG_CONTAINER_DIRS)
+    leaf_is_cred_stem = leaf_part.startswith("credentials.")
+    for part in parts[:-1]:
+        if part in ("credentials.json", "credentials.yaml", "credentials.ini", "credentials.xml"):
+            return True, part
+        if part == "credentials":
+            if in_dep_pkg and not leaf_is_cred_stem and leaf_part.endswith(_CODE_MODULE_SUFFIXES):
+                continue
             return True, part
 
     # Kubernetes service account secrets
@@ -124,6 +141,29 @@ def is_sensitive_path(path: str) -> tuple[bool, str]:
         return True, base
 
     return False, ""
+
+
+def is_ambiguous_dependency_credential_path(path: str) -> bool:
+    """Return True when a path is a dependency code module under a 'credentials/' directory.
+
+    Filename/path inspection alone cannot verify the absence of embedded secrets in such modules,
+    so callers may emit an uncertainty-qualified informational finding instead of claiming harmlessness.
+    """
+    if not path:
+        return False
+    is_sens, _ = is_sensitive_path(path)
+    if is_sens:
+        return False
+    clean = _clean_path(path.strip())
+    norm = os.path.normpath(clean)
+    parts = [p.lower() for p in Path(norm).parts]
+    leaf_part = parts[-1] if parts else ""
+    code_suffixes = (
+        ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx",
+        ".py", ".pyc", ".pyo", ".pyi", ".map", ".d.ts",
+    )
+    in_dep_pkg = any(pkg in parts[:-1] for pkg in ("node_modules", "site-packages", "dist-packages"))
+    return bool(in_dep_pkg and "credentials" in parts[:-1] and leaf_part.endswith(code_suffixes))
 
 
 SYSTEM_NOISE_PREFIXES = (

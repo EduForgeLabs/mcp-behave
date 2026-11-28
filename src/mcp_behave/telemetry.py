@@ -118,6 +118,7 @@ class TelemetryStore:
 
         # Bounded event queue, drop tracking, and explicit storage health state
         self._queue: queue.Queue[Optional[BehavioralEvent]] = queue.Queue(maxsize=queue_size)
+        self._critical_pending: list[BehavioralEvent] = []
         self._dropped_count = 0
         self._total_queue_drops = 0
         self._dropped_flush_events = 0
@@ -310,6 +311,26 @@ class TelemetryStore:
             return True
         except queue.Full:
             with self._lock:
+                self._dropped_count += 1
+                self._total_queue_drops += 1
+            return False
+
+    def record_critical(self, event: BehavioralEvent, timeout: float = 0.5) -> bool:
+        """Enqueue a critical lifecycle/shutdown diagnostic, falling back to a reserved slot if the queue is full."""
+        if not event.session_id:
+            event.session_id = self.session_id
+        if not event.server_id:
+            event.server_id = self.server_id
+        if event.timestamp is None:
+            event.timestamp = time.time()
+        try:
+            self._queue.put_nowait(event)
+            return True
+        except queue.Full:
+            with self._lock:
+                if len(self._critical_pending) < 16:
+                    self._critical_pending.append(event)
+                    return True
                 self._dropped_count += 1
                 self._total_queue_drops += 1
             return False
@@ -529,11 +550,15 @@ class TelemetryStore:
 
         while not self._stop_event.is_set() or not self._queue.empty():
             try:
-                # Check if drops need to be emitted
+                # Check if drops or reserved critical events need to be emitted
                 with self._lock:
                     pending_drops = self._dropped_count
                     if pending_drops > 0:
                         self._dropped_count = 0
+                    critical_events = list(self._critical_pending)
+                    self._critical_pending.clear()
+                if critical_events:
+                    batch_events.extend(critical_events)
                 if pending_drops > 0:
                     drop_event = BehavioralEvent(
                         event="telemetry_drop",

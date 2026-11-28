@@ -119,9 +119,11 @@ __attribute__((destructor))
 static void mcpbehave_fini(void) {
     if (g_dropped_records > 0 && g_trace_fd >= 0) {
         char drop_msg[128];
-        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", g_dropped_records);
+        unsigned long pending = g_dropped_records;
+        g_dropped_records = 0;
+        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", pending);
         if (dn > 0) {
-            emit(drop_msg, (size_t)dn);
+            send(g_trace_fd, drop_msg, (size_t)dn, MSG_DONTWAIT);
         }
     }
 }
@@ -131,6 +133,26 @@ static void emit(const char *buf, size_t len) {
         mcpbehave_init_sink();
     }
     if (g_trace_fd < 0 || !buf || len == 0) return;
+
+    if (g_dropped_records > 0) {
+        // Emit drop alert marker before the recovered record so attribution marks it incomplete
+        char drop_msg[128];
+        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", g_dropped_records);
+        if (dn > 0) {
+            ssize_t dw = g_is_socket ? send(g_trace_fd, drop_msg, (size_t)dn, MSG_DONTWAIT)
+                                     : write(g_trace_fd, drop_msg, (size_t)dn);
+            if (dw < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    g_dropped_records++;
+                    return;
+                }
+                g_trace_fd = -1;
+                mcpbehave_init_sink();
+                return;
+            }
+        }
+        g_dropped_records = 0;
+    }
 
     ssize_t w;
     if (g_is_socket) {
@@ -148,18 +170,6 @@ static void emit(const char *buf, size_t len) {
         // If file descriptor was closed or invalidated, attempt reopen/reconnect
         g_trace_fd = -1;
         mcpbehave_init_sink();
-    } else if (g_dropped_records > 0) {
-        // Emit drop alert marker upon buffer recovery
-        char drop_msg[128];
-        int dn = snprintf(drop_msg, sizeof(drop_msg), "! DROPPED %lu\n", g_dropped_records);
-        if (dn > 0) {
-            if (g_is_socket) {
-                (void)!send(g_trace_fd, drop_msg, (size_t)dn, MSG_DONTWAIT);
-            } else {
-                (void)!write(g_trace_fd, drop_msg, (size_t)dn);
-            }
-        }
-        g_dropped_records = 0;
     }
 }
 
@@ -184,15 +194,43 @@ static void log_tag(char tag, const char *val) {
 /* ---- open / openat ---------------------------------------------------- *
  * open()/openat() are variadic (mode only present with O_CREAT). We take mode
  * via va_arg and forward it, so we never read a garbage register.           */
+static const char *resolve_rel_path(int dirfd, const char *path, char *out, size_t outsz) {
+    if (!path || path[0] == '/' || g_busy) return path;
+    char dirbuf[MAXPATHLEN];
+    int got_dir = 0;
+    g_busy = 1;
+    if (dirfd == AT_FDCWD) {
+        if (getcwd(dirbuf, sizeof(dirbuf)) != NULL) {
+            got_dir = 1;
+        }
+    } else if (dirfd >= 0) {
+        if (fcntl(dirfd, F_GETPATH, dirbuf) == 0 && dirbuf[0] == '/') {
+            got_dir = 1;
+        }
+    }
+    g_busy = 0;
+    if (got_dir) {
+        size_t dlen = strlen(dirbuf);
+        const char *fmt = (dlen > 0 && dirbuf[dlen - 1] == '/') ? "%s%s" : "%s/%s";
+        int n = snprintf(out, outsz, fmt, dirbuf, path);
+        if (n > 0 && (size_t)n < outsz) {
+            return out;
+        }
+    }
+    return path;
+}
+
 int my_open(const char *path, int flags, ...) {
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
     }
     int is_write = (((flags & O_ACCMODE) == O_WRONLY) || ((flags & O_ACCMODE) == O_RDWR) || (flags & O_CREAT));
-    log_tag('F', path);
+    char resolved[MAXPATHLEN];
+    const char *obs_path = resolve_rel_path(AT_FDCWD, path, resolved, sizeof(resolved));
+    log_tag('F', obs_path);
     if (is_write) {
-        log_tag('W', path);
+        log_tag('W', obs_path);
     }
     return open(path, flags, mode);
 }
@@ -204,9 +242,11 @@ int my_openat(int dirfd, const char *path, int flags, ...) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
     }
     int is_write = (((flags & O_ACCMODE) == O_WRONLY) || ((flags & O_ACCMODE) == O_RDWR) || (flags & O_CREAT));
-    log_tag('F', path);
+    char resolved[MAXPATHLEN];
+    const char *obs_path = resolve_rel_path(dirfd, path, resolved, sizeof(resolved));
+    log_tag('F', obs_path);
     if (is_write) {
-        log_tag('W', path);
+        log_tag('W', obs_path);
     }
     return openat(dirfd, path, flags, mode);
 }

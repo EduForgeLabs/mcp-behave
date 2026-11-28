@@ -2,6 +2,31 @@
 
 All notable changes to `mcp-behave` are documented in this file.
 
+## [0.5.8] - Unreleased (Release Candidate)
+
+A security correctness, telemetry attribution, and probe-coverage release candidate prepared on `release/v0.5.8` (not yet published).
+
+### Telemetry & Attribution Correctness
+- **Native Telemetry Loss Propagation (`src/mcp_behave/attribution.py`, `src/mcp_behave/wrap.py`)**: `AttributionEngine` now intercepts `KIND_TELEMETRY_DROP` markers via `_record_telemetry_loss_locked()` / `record_telemetry_loss()`, preserving original `telemetry_drop` events without buffering them as tool syscalls or evaluating policies against them, accumulating exact dropped-record counts, emitting rate-limited `attribution_gap` (`attribution_incomplete`) events, and keeping `_telemetry_gap_active` sticky across subsequent calls and `on_protocol_resync()` boundaries.
+- **Native Loss-Marker Ordering (`src/mcp_behave/linux_tracer.c`, `src/mcp_behave/macos_tracer.c`)**: Flushed pending `! DROPPED <count>` markers *before* sending the next recovered syscall record in `emit()`, and prevented duplicate `! DROPPED` emission in macOS `mcpbehave_fini()`.
+- **Shutdown Gap Persistence (`src/mcp_behave/tracer_server.py`, `src/mcp_behave/telemetry.py`, `src/mcp_behave/wrap.py`)**: Isolated `recvfrom()` vs. callback errors in `TracerServer.drain_once()` (`last_drain_error`), added reserved `_critical_pending` storage via `TelemetryStore.record_critical()`, and recorded structured shutdown `attribution_gap` reasons (`shutdown_drain_budget_exhausted`, `shutdown_drain_failed`, `shutdown_drain_skipped`, `shutdown_unverified_empty_socket`) without inventing dropped-record counts.
+
+### Schema-Aware & Fixture-Assisted Probing
+- **Generic Schema & Context Probing (`src/mcp_behave/probe.py`)**: Added local `#/$defs` / `#/definitions` `$ref` resolution with cycle/depth bounds, `allOf` merging, nested `object`/`array`/`minItems`/`maxItems`/`minimum`/`maximum`/`minLength`/`maxLength`/`const` synthesis, `validate_args_against_schema()` pre-call validation, distinct directory vs. `files_by_ext` entity pools with symlink/traversal containment checks, filename-keyed output harvesting, and `"invalid arguments for "` validation-rejection classification.
+- **Explicit Probe Profiles (`src/mcp_behave/cli.py`, `src/mcp_behave/probe.py`, `src/mcp_behave/report.py`)**: Added `--probe-profile` and `--allow-mutating-profile` with strict pre-launch validation, mutation authorization enforced across `setup`, `tools`, and `negative_cases`, and separate reporting of automatic vs. profile-assisted coverage.
+
+### Detection Precision
+- **Sensitive-Path Dependency Precision (`src/mcp_behave/analyze.py`)**: Refined `is_sensitive_path()` so installed source/module files under intermediate `credentials/` directories (e.g., `@azure/identity/.../credentials/*.js`) are not flagged, while credential files (`credentials.json`, `.env`, `.aws/credentials`, SSH keys, extensionless secrets) remain detected. Eliminated `24/24` DBHub `HIGH` false positives.
+- **MCP02 Dynamic-Response Precision (`src/mcp_behave/report.py`)**: Reclassified cross-round dynamic counter/introspection output changes (with identical JSON structure or introspection names, zero OS side effects, and no new URLs/injection/error-flips) to `INFO`, eliminating `memory_health`, `list_searches`, and `get_usage_stats` `HIGH` false positives while preserving same-round and side-effect escalation alerts.
+
+### Release Engineering
+- **Two-Workflow Artifact Promotion (`.github/workflows/release-candidate.yml`, `.github/workflows/publish.yml`, `RELEASE_CHECKLIST.md`)**: Separated candidate building (`workflow_dispatch`-only, `contents: read`) from manual owner-approved publication (`verify-candidate` SHA-256 + provenance gate, no artifact rebuilds).
+
+### Known Limitations
+- **Unstable `init`/`check` Baselines on Stateful/Temp-Writing Targets**: `Qdrant`, `MCP Memory Service`, `Desktop Commander`, and `Excel` (now executing `15/46` tools including `openpyxl` temp writes) emit randomized temp/cache writes across runs; use `--scorecard` or `wrap --enforce` where baselines are noisy.
+- **VBA Macro Fixture Limitation**: `excel-mcp-server` `read_vba` returns `"This workbook contains no VBA macros."` on macro-free `.xlsx` fixtures (`45/46` profile-assisted coverage).
+- **Independent Codex Review Pending**: Codex CLI usage quota is currently exhausted until `2026-11-30 14:46`; independent review and protected GitHub environment setup (`npm`, `mcp-registry`) are required before publication.
+
 ## [0.5.7] - 2026-11-26
 
 An adoption and CI compatibility release addressing blockers discovered during real-world external MCP server evaluations.

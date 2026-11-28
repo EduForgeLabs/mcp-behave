@@ -53,6 +53,8 @@ class TracerServer:
         self.evicted_pid_count: int = 0
         self.pid_reuse_detected: bool = False
         self._last_coverage_warn_ts: Optional[float] = None
+        self.total_dropped_records: int = 0
+        self.total_drop_events: int = 0
 
         # Strictly limit socket path to /tmp to prevent exceeding Darwin's 104-byte sun_path limit
         short_id = session_id.replace("-", "")[:8]
@@ -60,6 +62,7 @@ class TracerServer:
 
         self._server_sock: Optional[socket.socket] = None
         self._child_env: Dict[str, str] = {}
+        self.last_drain_error: Optional[Exception] = None
 
     def start(self) -> Dict[str, str]:
         """Bind the UNIX domain datagram socket and register non-blocking reader."""
@@ -110,15 +113,21 @@ class TracerServer:
             return False
 
     async def wait_for_pid_handshake(self, pid: int, timeout: float = 0.5) -> bool:
-        """Wait up to timeout seconds for a specific child PID to report READY."""
+        """Wait up to timeout monotonic seconds for a specific child PID to report READY."""
         if pid in self.instrumented_pids:
             return True
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
             if pid in self.instrumented_pids:
                 return True
             await asyncio.sleep(0.02)
-        return pid in self.instrumented_pids
+        if pid in self.instrumented_pids:
+            return True
+        if not hasattr(self, "_timed_out_pids"):
+            self._timed_out_pids: set[int] = set()
+            self.late_handshake_pids: set[int] = set()
+        self._timed_out_pids.add(pid)
+        return False
 
     def get_uninstrumented_descendants(self, grace_period: float = 0.5) -> List[Tuple[int, str]]:
         """Return list of (pid, path) for spawned child processes that never reported READY."""
@@ -302,6 +311,18 @@ class TracerServer:
                     self._instrumented_times[pid] = now
                     prev_ready = self._ready_counts.pop(pid, 0)
                     self._ready_counts[pid] = prev_ready + 1
+                    timed_out_pids = getattr(self, "_timed_out_pids", None)
+                    if timed_out_pids and pid in timed_out_pids:
+                        timed_out_pids.discard(pid)
+                        if not hasattr(self, "late_handshake_pids"):
+                            self.late_handshake_pids = set()
+                        self.late_handshake_pids.add(pid)
+                        cb = getattr(self, "on_late_handshake_fn", None)
+                        if cb is not None:
+                            try:
+                                cb(pid)
+                            except Exception:
+                                pass
                     self._pid_event_counter += 1
                     if self._pid_event_counter % 256 == 0:
                         self.prune_dead_pids(now=now)
@@ -353,6 +374,8 @@ class TracerServer:
             if s.startswith("! DROPPED "):
                 count_str = s[10:].strip()
                 count = int(count_str) if count_str.isdigit() else 1
+                self.total_drop_events += 1
+                self.total_dropped_records += count
                 evt = BehavioralEvent(
                     event="telemetry_drop",
                     session_id=self.session_id,
@@ -410,19 +433,25 @@ class TracerServer:
         Returns True when the socket receive queue is drained (BlockingIOError),
         or False if max_packets was reached or an error/stopped state occurred.
         """
+        self.last_drain_error = None
         if self._stopped or not self._server_sock:
             return False
         for _ in range(max_packets):
             try:
                 data, _ = self._server_sock.recvfrom(65536)
-                if not data:
-                    continue
-                self._handle_raw_data(data)
             except BlockingIOError:
                 return True
             except InterruptedError:
                 continue
-            except Exception:
+            except Exception as exc:
+                self.last_drain_error = exc
+                return False
+            if not data:
+                continue
+            try:
+                self._handle_raw_data(data)
+            except Exception as exc:
+                self.last_drain_error = exc
                 return False
         return False
 

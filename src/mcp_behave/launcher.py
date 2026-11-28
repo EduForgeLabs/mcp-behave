@@ -29,12 +29,20 @@ def get_tracer_environment(
         return {}, "disabled_by_config"
 
     import platform
-    from .probe import _linux_tracer_so, _macos_tracer_dylib, _target_is_hardened
+    from .probe import _linux_tracer_so, _macos_tracer_dylib, _target_binary_tracing_status, _target_is_hardened
 
-    # Check hardened runtime (SIP/hardened binaries refuse injection)
-    is_hardened = _target_is_hardened(resolved_binary)
-    if is_hardened:
-        return {}, "hardened_runtime"
+    # Check hardened runtime / SIP-restricted binaries (respecting _target_is_hardened for testability)
+    if _target_is_hardened(resolved_binary):
+        _, block_reason = _target_binary_tracing_status(resolved_binary)
+        return {}, block_reason or "hardened_runtime"
+
+    # If the target is a shebang script that was not unwrapped, check its interpreter
+    if platform.system() == "Darwin":
+        interp = _inspect_shebang_interpreter(resolved_binary, os.environ)
+        if interp is not None:
+            iblocked, ireason = _target_binary_tracing_status(interp)
+            if iblocked:
+                return {}, ireason or "sip_restricted"
 
     sys_name = platform.system()
     if sys_name == "Darwin":
@@ -204,10 +212,221 @@ def resolve_server_executable(
     return resolved_path, sha256_hex
 
 
+def _inspect_shebang_interpreter(script_path: str, env: Dict[str, str]) -> Optional[str]:
+    """Return the resolved interpreter binary if `script_path` is a simple shebang script."""
+    try:
+        with open(script_path, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return None
+    if not head.startswith(b"#!"):
+        return None
+    first_line = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+    if not first_line or any(ch in first_line for ch in ("$", "`", ";", "|", "&", ">", "<", "\"", "'")):
+        return None
+    parts = first_line.split()
+    if not parts:
+        return None
+    if parts[0] == "/usr/bin/env":
+        if len(parts) != 2 or parts[1].startswith("-"):
+            return None
+        resolved, _ = resolve_server_executable(parts[1], env)
+        return resolved
+    return parts[0]
+
+
+def resolve_darwin_npx_invocation(
+    resolved_binary: str,
+    argv_rest: List[str],
+    child_env: Dict[str, str],
+) -> Tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
+    """Narrowly scoped Darwin npx launch adapter (Option A).
+
+    Delegates package, version, and `bin` metadata resolution to `npx` itself via
+    `npx ... -p <pkg> -c 'node -e ...'`, then launches the resolved non-SIP Node/binary
+    entrypoint directly so DYLD_INSERT_LIBRARIES is not stripped by `/bin/sh` or
+    `/usr/bin/env`. Returns (effective_cmd, metadata) or (None, metadata_if_attempted).
+    """
+    import json
+    import subprocess
+    if sys.platform != "darwin":
+        return None, None
+    bname = Path(resolved_binary).name
+    if bname not in ("npx", "npx-cli.js"):
+        return None, None
+
+    # Parse supported npx flags strictly; never guess or evaluate shell expressions
+    npx_flags: List[str] = []
+    pkg_spec: Optional[str] = None
+    explicit_bin: Optional[str] = None
+    server_args: List[str] = []
+
+    i = 0
+    safe_bool_flags = {"-y", "--yes", "-q", "--quiet", "--no", "--no-install", "--prefer-offline", "--offline"}
+    unsupported_flags = {"-c", "--call", "--shell", "-w", "--workspace", "--workspaces", "--"}
+    while i < len(argv_rest):
+        tok = argv_rest[i]
+        if tok in unsupported_flags or tok.startswith("--shell="):
+            return None, {"status": "skipped_unsupported_flag", "flag": tok, "unmonitored_install": False}
+        if tok in safe_bool_flags:
+            npx_flags.append(tok)
+            i += 1
+            continue
+        if tok in ("-p", "--package"):
+            if pkg_spec is not None or i + 1 >= len(argv_rest):
+                return None, {"status": "skipped_ambiguous_package_flag", "unmonitored_install": False}
+            pkg_spec = argv_rest[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--package="):
+            if pkg_spec is not None:
+                return None, {"status": "skipped_ambiguous_package_flag", "unmonitored_install": False}
+            pkg_spec = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return None, {"status": "skipped_unsupported_flag", "flag": tok, "unmonitored_install": False}
+        # First positional argument
+        if pkg_spec is None:
+            pkg_spec = tok
+        else:
+            explicit_bin = tok
+        server_args = list(argv_rest[i + 1:])
+        break
+
+    if not pkg_spec:
+        return None, {"status": "skipped_no_package", "unmonitored_install": False}
+
+    # Ensure non-interactive resolution when user passed -y/--yes or resolve via npx -p
+    probe_js = (
+        'const fs=require("fs"),p=require("path");'
+        'const d=process.env.PATH.split(p.delimiter)[0];'
+        'const bins=fs.existsSync(d)?fs.readdirSync(d).filter(f=>!f.startsWith(".")):[];'
+        'console.log(JSON.stringify({binDir:d,bins:bins.map(b=>({name:b,real:fs.realpathSync(p.join(d,b))}))}))'
+    )
+    # Use node + resolved_binary if resolved_binary is npx script, to avoid /usr/bin/env
+    npx_base_cmd, _ = resolve_shebang_invocation(resolved_binary, [], child_env)
+    probe_cmd = npx_base_cmd + [f for f in npx_flags if f != "--no" and f != "--no-install"]
+    if "--no" in npx_flags or "--no-install" in npx_flags:
+        probe_cmd += [f for f in npx_flags if f in ("--no", "--no-install")]
+    probe_cmd += ["-p", pkg_spec, "-c", f"node -e {json.dumps(probe_js)}"]
+
+    try:
+        proc = subprocess.run(
+            probe_cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=child_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, {"status": "resolution_failed", "error": str(exc), "requested_pkg": pkg_spec, "unmonitored_install": True}
+
+    if proc.returncode != 0:
+        return None, {
+            "status": "resolution_failed",
+            "returncode": proc.returncode,
+            "requested_pkg": pkg_spec,
+            "unmonitored_install": True,
+        }
+
+    parsed = None
+    for line in reversed(proc.stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and '"bins"' in s:
+            try:
+                parsed = json.loads(s)
+                break
+            except json.JSONDecodeError:
+                pass
+    if not parsed or not parsed.get("bins"):
+        return None, {"status": "resolution_empty", "requested_pkg": pkg_spec, "unmonitored_install": True}
+
+    bins = parsed["bins"]
+    selected = None
+    if explicit_bin:
+        for b in bins:
+            if b["name"] == explicit_bin:
+                selected = b
+                break
+    elif len(bins) == 1:
+        selected = bins[0]
+    else:
+        # Derive unscoped package name (e.g. @scope/pkg@1.2.3 -> pkg)
+        base_pkg = pkg_spec.lstrip("@").split("/")[-1].split("@")[0]
+        for b in bins:
+            if b["name"] == base_pkg:
+                selected = b
+                break
+
+    if not selected:
+        return None, {
+            "status": "ambiguous_bin",
+            "requested_pkg": pkg_spec,
+            "available_bins": [b["name"] for b in bins],
+            "unmonitored_install": True,
+        }
+
+    real_bin = selected["real"]
+    if not os.path.isfile(real_bin):
+        return None, {"status": "missing_resolved_bin", "resolved_bin": real_bin, "unmonitored_install": True}
+
+    # Check if resolved bin is a Node/JS entry or shebang script
+    eff_cmd, _ = resolve_shebang_invocation(real_bin, server_args, child_env)
+    if eff_cmd[0] == real_bin and real_bin.endswith((".js", ".mjs", ".cjs")):
+        node_bin, _ = resolve_server_executable("node", child_env)
+        if os.path.isabs(node_bin) and os.path.isfile(node_bin):
+            eff_cmd = [node_bin, real_bin] + server_args
+
+    return eff_cmd, {
+        "status": "resolved",
+        "unmonitored_install": True,
+        "requested_pkg": pkg_spec,
+        "bin_name": selected["name"],
+        "resolved_bin": real_bin,
+        "effective_entry": eff_cmd[0],
+    }
+
+
+def resolve_shebang_invocation(
+    resolved_binary: str,
+    argv_rest: List[str],
+    child_env: Dict[str, str],
+) -> Tuple[List[str], Optional[str]]:
+    """Safely unwrap `#!/usr/bin/env <prog>` on macOS when `<prog>` is non-SIP/non-hardened.
+
+    Preserves the original command arguments and execution semantics without invoking
+    any shell or modifying installed packages. Returns (effective_cmd, unwrap_reason_or_none).
+    """
+    import platform
+    if platform.system() != "Darwin":
+        return [resolved_binary] + list(argv_rest), None
+    try:
+        with open(resolved_binary, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return [resolved_binary] + list(argv_rest), None
+    if not head.startswith(b"#!"):
+        return [resolved_binary] + list(argv_rest), None
+    first_line = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+    if not first_line or any(ch in first_line for ch in ("$", "`", ";", "|", "&", ">", "<", "\"", "'")):
+        return [resolved_binary] + list(argv_rest), None
+    parts = first_line.split()
+    if len(parts) == 2 and parts[0] == "/usr/bin/env" and not parts[1].startswith("-"):
+        interp_bin, _ = resolve_server_executable(parts[1], child_env)
+        if os.path.isabs(interp_bin) and os.path.isfile(interp_bin):
+            from .probe import _target_binary_tracing_status
+            blocked, _ = _target_binary_tracing_status(interp_bin)
+            if not blocked:
+                return [interp_bin, resolved_binary] + list(argv_rest), f"unwrapped_env:{parts[1]}"
+    return [resolved_binary] + list(argv_rest), None
+
+
 async def spawn_child_server(
     server_cmd: List[str],
     env: Optional[Dict[str, str]] = None,
     augment_path: bool = False,
+    unwrap_shebang: bool = False,
 ) -> Tuple[asyncio.subprocess.Process, str, Optional[str]]:
     """Spawn target MCP server subprocess with start_new_session=True.
 
@@ -231,7 +450,10 @@ async def spawn_child_server(
 
     # Resolve executable path (using fallback dirs strictly for resolution)
     resolved_binary, resolved_sha256 = resolve_server_executable(server_cmd[0], child_env)
-    eff_cmd = [resolved_binary] + list(server_cmd[1:])
+    if unwrap_shebang:
+        eff_cmd, _ = resolve_shebang_invocation(resolved_binary, list(server_cmd[1:]), child_env)
+    else:
+        eff_cmd = [resolved_binary] + list(server_cmd[1:])
 
     # Child PATH augmentation is opt-in only
     if augment_path:
@@ -288,37 +510,100 @@ async def terminate_process_group(
     # cannot tell us whether the original group still has members.
     pgid = proc.pid
     loop = asyncio.get_running_loop()
+    eperm_reported = False
 
-    def signal_group(sig: int) -> bool:
+    def _inspect_live_group_members() -> Optional[List[int]]:
+        """Inspect live processes in `pgid` owned by current UID using portable `ps -ax`."""
+        import subprocess
+        try:
+            ps_out = subprocess.run(
+                ["ps", "-o", "pid=,ppid=,pgid=,uid=", "-ax"],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            if ps_out.returncode != 0:
+                return None
+            my_uid = os.getuid() if hasattr(os, "getuid") else None
+            live: List[int] = []
+            for line in ps_out.stdout.splitlines():
+                cols = line.split()
+                if len(cols) < 4:
+                    continue
+                try:
+                    p_pid, _p_ppid, p_pgid, p_uid = int(cols[0]), int(cols[1]), int(cols[2]), int(cols[3])
+                except ValueError:
+                    continue
+                if p_pgid == pgid and p_pid != proc.pid and (my_uid is None or p_uid == my_uid):
+                    live.append(p_pid)
+            return live
+        except Exception:
+            return None
+
+    def signal_group(sig: int) -> str:
+        nonlocal eperm_reported
         try:
             os.killpg(pgid, sig)
+            return "signaled"
         except ProcessLookupError:
-            return False
+            return "gone"
+        except PermissionError as exc:
+            # On macOS, a departing/exited session leader returns EPERM on killpg(pgid, 0).
+            # Only treat as cleanly gone if root already exited AND ps confirms zero live members.
+            if proc.returncode is not None:
+                members = _inspect_live_group_members()
+                if members == []:
+                    return "gone"
+                if members:
+                    for m_pid in members:
+                        try:
+                            os.kill(m_pid, signal.SIGTERM if sig == 0 else sig)
+                        except OSError:
+                            pass
+                    return "signaled"
+            if not eperm_reported:
+                print(f"mcp-behave wrap: cannot signal owned group {pgid}: {exc}", file=sys.stderr)
+                eperm_reported = True
+            return "eperm"
         except OSError as exc:
             print(f"mcp-behave wrap: cannot signal owned group {pgid}: {exc}", file=sys.stderr)
-        return True
+            return "error"
 
-    async def wait_until_gone(timeout: float) -> bool:
+    async def wait_until_gone(timeout: float) -> str:
         deadline = loop.time() + timeout
         while True:
-            if not signal_group(0):
+            status = signal_group(0)
+            if status == "gone":
                 # Once the group is absent, never signal that numeric ID again.
-                return True
+                return "gone"
+            if status == "eperm":
+                # On macOS, a departing/exited session leader frequently causes killpg(..., 0)
+                # to return EPERM. Do not treat EPERM as gone, and do not spin-log.
+                return "eperm"
             remaining = deadline - loop.time()
             if remaining <= 0:
-                return False
+                return "alive"
             await asyncio.sleep(min(PROCESS_POLL_INTERVAL, remaining))
 
-    gone = await wait_until_gone(grace_period if original_exit_code is None else 0)
+    state = await wait_until_gone(grace_period if original_exit_code is None else 0)
     for sig, timeout in ((signal.SIGTERM, TERM_TIMEOUT), (signal.SIGKILL, KILL_TIMEOUT)):
-        if gone:
+        if state in ("gone", "eperm"):
             break
-        if not signal_group(sig):
-            gone = True
+        sig_status = signal_group(sig)
+        if sig_status in ("gone", "eperm"):
+            state = sig_status
             break
-        gone = await wait_until_gone(timeout)
+        state = await wait_until_gone(timeout)
 
-    if not gone:
+    if state == "eperm" and proc.returncode is None:
+        # Fallback to direct root termination if group signaling was denied while root lives
+        try:
+            proc.terminate()
+            await asyncio.wait_for(wait_for_root_exit(proc), timeout=TERM_TIMEOUT)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    elif state == "alive":
         print(f"mcp-behave wrap: incomplete cleanup: group {pgid} still exists after SIGKILL",
               file=sys.stderr)
     if proc.returncode is None:

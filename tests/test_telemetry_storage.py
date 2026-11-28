@@ -244,7 +244,7 @@ def test_protocol_enforcement_continues_when_telemetry_fails(tmp_path: Path):
                     state_dir=str(tmp_path / "tel_state"),
                     lockfile_path=str(lf_path),
                     enforce=True,
-                    enable_trace=False,
+                    enable_trace=True,
                     enable_reverify=False,
                     stdin_reader_override=reader,
                     stdout_writer_override=writer,

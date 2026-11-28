@@ -132,4 +132,17 @@ docker run --rm --network none \
   'cp -r /fixtures/excel /workspace/excel_work && mcp-behave --json --no-dns --probe-rounds 2 -- /opt/target-venv/bin/excel-mcp-server stdio --allow-dir /workspace/excel_work/allowed'
 ```
 
-Unverified example CI workflows (validated locally via Docker, not yet executed on GitHub-hosted runners) are documented in [examples/integrations/README.md](examples/integrations/README.md).
+---
+
+## 6. `v0.5.8` Release Candidate Validation (Unpublished)
+
+> **Status:** Validated locally on `release/v0.5.8` using built `mcp_behave-0.5.8-py3-none-any.whl` (SHA-256: `6b7ef22d37287761e44488286b6a3cec38b2fbcb5a0cbdcc0ced1ab19d568bbb`) in isolated `--network none` Linux containers (`LD_PRELOAD` active). **`v0.5.8` is not yet published.**
+
+| Server | `v0.5.7` Auto | `v0.5.8` RC Auto | `v0.5.8` RC Profile | `wrap` & `--enforce` | Telemetry Uncertainty | False-Positive Reduction |
+|---|---:|---:|---:|---|---|---|
+| **MotherDuck `1.1.1`** | `3/4` (`75.0%`) | `3/4` (`75.0%`) | — | `7/7` & `7/7` | `30` drops / `147` rec -> `correlated`, `2` gaps (`session_end=1`) | `0` `HIGH` |
+| **Excel `2.3.7`** | `1/46` (`2.2%`) | **`15/46` (`32.6%`)** | **`45/46` (`97.8%`)** (`1/1` setup, `2/2` neg) | `8/8` & `8/8` | `5` drops / `21` rec -> `correlated`, `2` gaps (`session_end=1`) | `0` `HIGH` |
+| **Qdrant `0.9.0`** | `2/2` (`100.0%`) | `2/2` (`100.0%`) | — | `4/4` & `4/4` | `14` drops / `192` rec -> `correlated`, `2` gaps (`session_end=1`) | `0` `HIGH` |
+| **DBHub `2.1.0`** | `1/2` (`50.0%`) | `1/2` (`50.0%`) | **`2/2` (`100.0%`)** (`1/1` neg) | `6/6` & `6/6` | `47` drops / `482` rec -> `correlated`, `2` gaps (`session_end=1`) | **`24` -> `0` `HIGH`** (`@azure/identity`) |
+| **MCP Memory Service `13.0.0`** | `26/28` (`92.9%`) | **`28/28` (`100.0%`)** | — | `8/8` & `8/8` | `9` drops / `154` rec -> `correlated`, `2` gaps (`session_end=1`) | `memory_health` `MCP02` `HIGH` -> `INFO` (`2` `destructiveHint` `HIGH` retained) |
+| **Desktop Commander `0.3.4`** | `15/25` (`60.0%`) | `15/25` (`60.0%`) | — | `7/7` & `7/7` | `267` drops / `1855` rec -> `correlated`, `3` gaps (`session_end=1`) | `list_searches` & `get_usage_stats` `MCP02` `HIGH` -> `INFO` |

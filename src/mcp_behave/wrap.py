@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from .bus import EventBus
 from .attribution import AttributionEngine
@@ -29,6 +29,7 @@ from .events import (
     KIND_SANDBOX_STATUS,
     KIND_SESSION_END,
     KIND_SESSION_START,
+    KIND_TELEMETRY_DROP,
     SEVERITY_HIGH,
 )
 from .identity import resolve_package_identity
@@ -36,12 +37,14 @@ from .launcher import (
     derive_server_id,
     get_tracer_environment,
     prepare_sandbox_command,
+    resolve_darwin_npx_invocation,
     resolve_server_executable,
+    resolve_shebang_invocation,
     spawn_child_server,
     terminate_process_group,
     wait_for_root_exit,
 )
-from .lockfile import Lockfile, ServerLock, load_lockfile
+from .lockfile import Lockfile, ServerLock, find_lockfile_with_source, load_lockfile
 from .protocol import ProtocolMonitor, StreamingFramer
 from .telemetry import (
     DEFAULT_MAX_JSONL_BACKUPS,
@@ -72,16 +75,20 @@ def send_macos_notification(title: str, message: str) -> None:
 async def child_stdin_writer(
     queue: asyncio.Queue[Optional[bytes]],
     writer: asyncio.StreamWriter,
+    should_abort: Optional[Callable[[], bool]] = None,
 ) -> None:
     """Single serialized writer for child stdin.
 
     All client messages and proxy probes flow through this queue,
     ensuring whole complete lines are written atomically with zero splicing or tearing.
+    Bytes already written to child stdin before enforcement failure is detected cannot be recalled.
     """
     while True:
         line_bytes = await queue.get()
         try:
             if line_bytes is None:
+                return
+            if should_abort is not None and should_abort():
                 return
             writer.write(line_bytes)
             await writer.drain()
@@ -125,6 +132,9 @@ async def client_to_server_pump(
 
             # Disambiguate client request ID if it collides with an issued/tombstoned probe ID
             line_bytes = monitor.translate_colliding_client_request(line_bytes)
+
+            if stop_event.is_set():
+                break
 
             # 1. Hot path: Forward complete line to serialized child stdin writer queue
             await stdin_queue.put(line_bytes)
@@ -321,6 +331,14 @@ async def run_proxy(
     stdout_writer_override: Optional[asyncio.StreamWriter] = None,
 ) -> int:
     """Run the transparent proxy event loop."""
+    if not enable_trace and enforce and fail_mode == "fail-closed":
+        print(
+            "error: --enforce with --fail-mode fail-closed requires native OS tracing and cannot be combined with --no-trace. "
+            "Remove --no-trace or pass --fail-mode fail-open.",
+            file=sys.stderr,
+        )
+        return 2
+
     loop = asyncio.get_running_loop()
     if not math.isfinite(grace_period):
         raise ValueError("grace_period must be finite")
@@ -343,7 +361,7 @@ async def run_proxy(
         wal_checkpoint_bytes=wal_checkpoint_bytes,
     )
 
-    monitor = tracer_server = child_proc = spawn_task = None
+    monitor = attribution_engine = tracer_server = child_proc = spawn_task = None
     read_transport = w_transport = w_protocol = None
     registered_signals = []
     tasks = []
@@ -351,6 +369,62 @@ async def run_proxy(
     shutting_down = False
     grace_deadline = None
     exit_code = 137
+    stop_event = asyncio.Event()
+    enforcement_failed = False
+    enforcement_fail_reason: Optional[str] = None
+    stdin_queue: Optional[_BoundedByteQueue] = None
+
+    def _trigger_fail_closed(reason: str) -> None:
+        nonlocal enforcement_failed, enforcement_fail_reason
+        if not enforcement_failed:
+            enforcement_failed = True
+            enforcement_fail_reason = reason
+            print(
+                f"error: --enforce with --fail-mode fail-closed detected tracing coverage failure ({reason}); "
+                "halting request forwarding.",
+                file=sys.stderr,
+            )
+        stop_event.set()
+        if stdin_queue is not None:
+            stdin_queue.put_nowait(None)
+
+    tracer_finalized = False
+    shutdown_gap_reason: Optional[str] = None
+
+    def _finalize_tracer_drain() -> None:
+        nonlocal tracer_finalized, shutdown_gap_reason
+        if tracer_server is None or tracer_finalized:
+            return
+        tracer_finalized = True
+        if (
+            child_proc is not None
+            and child_proc.returncode is not None
+            and hasattr(tracer_server, "drain_once")
+        ):
+            try:
+                drained_all = tracer_server.drain_once()
+                if getattr(tracer_server, "last_drain_error", None) is not None:
+                    shutdown_gap_reason = "shutdown_drain_failed"
+                elif not drained_all:
+                    shutdown_gap_reason = "shutdown_drain_budget_exhausted"
+                else:
+                    shutdown_gap_reason = "shutdown_unverified_empty_socket"
+            except Exception as exc:
+                print(f"mcp-behave wrap: error closing tracer drain: {exc}", file=sys.stderr)
+                shutdown_gap_reason = "shutdown_drain_failed"
+        else:
+            shutdown_gap_reason = "shutdown_drain_skipped"
+        # Stop reading before close so a sender cannot prolong close by refilling the socket.
+        tracer_server._stopped = True
+        _close("tracer", tracer_server.close)
+        _incomplete("tracer telemetry", "possible loss of unread datagrams at shutdown (monitoring limitation; not a server fault)")
+        if attribution_engine is not None and shutdown_gap_reason is not None:
+            attribution_engine.record_telemetry_loss(
+                dropped_records=None,
+                source="tracer_shutdown",
+                reason=shutdown_gap_reason,
+                emit_key="shutdown_telemetry_incomplete",
+            )
 
     def start_task(coro):
         task = asyncio.create_task(coro)
@@ -459,7 +533,20 @@ async def run_proxy(
 
             # Offline package identity resolution and lockfile discovery (Milestone 3)
             live_identity = resolve_package_identity(server_cmd, augment_path=augment_path, allow_network=False)
-            lockfile = load_lockfile(lockfile_path)
+            if lockfile_path is not None:
+                resolved_lock_path = Path(lockfile_path).resolve()
+                lockfile_source = "explicit"
+                lockfile = load_lockfile(lockfile_path)
+                if lockfile is None:
+                    print(
+                        f"error: explicit --lockfile '{lockfile_path}' could not be loaded or is invalid.",
+                        file=sys.stderr,
+                    )
+                    return 2
+            else:
+                found_lock_path, lockfile_source = find_lockfile_with_source()
+                resolved_lock_path = found_lock_path
+                lockfile = load_lockfile(found_lock_path) if found_lock_path else None
             server_lock: Optional[ServerLock] = None
             if isinstance(lockfile, Lockfile):
                 server_lock = lockfile.get_server(eff_server_id)
@@ -495,7 +582,10 @@ async def run_proxy(
             def on_attribution_gap(gap_evt: BehavioralEvent) -> None:
                 gap_evt.session_id = session_id
                 bus.publish_sync(gap_evt)
-                telemetry.record(gap_evt)
+                if (gap_evt.payload or {}).get("source") == "tracer_shutdown" and hasattr(telemetry, "record_critical"):
+                    telemetry.record_critical(gap_evt, timeout=0.5)
+                else:
+                    telemetry.record(gap_evt)
 
             # Attribution Engine (Milestone 4)
             attribution_engine = AttributionEngine(
@@ -558,11 +648,35 @@ async def run_proxy(
                     bus.publish_sync(v)
                     telemetry.record(v)
                     monitor._emit_alert(v)
+                if enforce and fail_mode == "fail-closed" and enable_trace:
+                    evt_payload = evt.payload or {}
+                    if evt.kind == KIND_TELEMETRY_DROP or (
+                        evt.kind == "blind_spot"
+                        and evt_payload.get("status") in ("uninstrumented_child", "degraded")
+                    ):
+                        _trigger_fail_closed(str(evt_payload.get("reason") or evt.event))
 
             resolved_binary, _ = resolve_server_executable(sandboxed_cmd[0])
+            npx_meta: Optional[Dict[str, Any]] = None
+            effective_cmd = sandboxed_cmd
+            unwrap_reason: Optional[str] = None
+            spawn_cmd = sandboxed_cmd
+            if enable_trace:
+                npx_eff, npx_meta = resolve_darwin_npx_invocation(
+                    resolved_binary, list(sandboxed_cmd[1:]), dict(os.environ)
+                )
+                if npx_eff is not None:
+                    effective_cmd = npx_eff
+                    spawn_cmd = npx_eff
+                    unwrap_reason = "darwin_npx_adapter"
+                else:
+                    effective_cmd, unwrap_reason = resolve_shebang_invocation(
+                        resolved_binary, list(sandboxed_cmd[1:]), dict(os.environ)
+                    )
+            trace_target_binary = effective_cmd[0] if effective_cmd else resolved_binary
 
             if enable_trace:
-                interposer_env, disabled_reason = get_tracer_environment(resolved_binary, enable_trace=True)
+                interposer_env, disabled_reason = get_tracer_environment(trace_target_binary, enable_trace=True)
                 if not disabled_reason and interposer_env:
                     tracer_server = TracerServer(session_id=session_id, on_event_fn=on_os_event, loop=loop)
                     trace_sock_env = tracer_server.start()
@@ -572,11 +686,22 @@ async def run_proxy(
                 else:
                     tracing_status = "disabled"
                     tracing_reason = disabled_reason or "tracer_unavailable"
+                    if tracing_reason in ("sip_restricted", "hardened_runtime"):
+                        print(
+                            f"mcp-behave wrap: native OS tracing unavailable ({tracing_reason}) for '{trace_target_binary}'; "
+                            "monitoring continues with protocol-level visibility only.",
+                            file=sys.stderr,
+                        )
+                    if enforce and fail_mode == "fail-closed":
+                        print(
+                            f"error: --enforce with --fail-mode fail-closed requires active native OS tracing, "
+                            f"but tracing is disabled ({tracing_reason}) for '{trace_target_binary}'.",
+                            file=sys.stderr,
+                        )
+                        return 2
             else:
                 tracing_status = "disabled"
                 tracing_reason = "disabled_by_config"
-
-            stop_event = asyncio.Event()
 
             def handle_signal(sig):
                 nonlocal sig_received
@@ -590,6 +715,14 @@ async def run_proxy(
                     os.killpg(child_proc.pid, sig)
                 except ProcessLookupError:
                     pass
+                except PermissionError as exc:
+                    if child_proc.returncode is None:
+                        try:
+                            child_proc.send_signal(sig)
+                        except ProcessLookupError:
+                            pass
+                        except OSError as inner_exc:
+                            _incomplete("signal forwarding", inner_exc)
                 except OSError as exc:
                     _incomplete("signal forwarding", exc)
 
@@ -602,16 +735,44 @@ async def run_proxy(
 
             # Spawn child server process in its own process group with tracer environment
             spawn_task = asyncio.create_task(spawn_child_server(
-                sandboxed_cmd, env=tracer_child_env, augment_path=augment_path
+                spawn_cmd, env=tracer_child_env, augment_path=augment_path, unwrap_shebang=enable_trace
             ))
             child_proc, resolved_cmd0, resolved_sha256 = await asyncio.shield(spawn_task)
 
             if tracer_server:
-                handshake_ok = await tracer_server.wait_for_pid_handshake(child_proc.pid, timeout=0.5)
+                try:
+                    hs_timeout = float(os.environ.get("MCP_BEHAVE_HANDSHAKE_TIMEOUT", "1.5"))
+                except ValueError:
+                    hs_timeout = 1.5
+                hs_timeout = max(0.1, min(10.0, hs_timeout))
+                handshake_ok = await tracer_server.wait_for_pid_handshake(child_proc.pid, timeout=hs_timeout)
                 if handshake_ok:
                     tracing_status = "active"
                     tracing_reason = "handshake_confirmed"
                 else:
+                    def _on_late_ready(late_pid: int) -> None:
+                        if late_pid != child_proc.pid:
+                            return
+                        late_evt = BehavioralEvent(
+                            event="os_tracing_status",
+                            session_id=session_id,
+                            server_id=eff_server_id,
+                            kind=KIND_OS_TRACING,
+                            timestamp=time.time(),
+                            source="monitor",
+                            evidence_tier="observed",
+                            payload={
+                                "status": "partial",
+                                "reason": "late_handshake_confirmed",
+                                "backend": "interposition",
+                                "pid": late_pid,
+                                "initial_blind_spot": True,
+                            },
+                        )
+                        bus.publish_sync(late_evt)
+                        telemetry.record(late_evt)
+
+                    tracer_server.on_late_handshake_fn = _on_late_ready
                     blind_spot_evt = BehavioralEvent(
                         event="blind_spot",
                         session_id=session_id,
@@ -655,10 +816,15 @@ async def run_proxy(
                     "server_id": eff_server_id,
                     "session_id": session_id,
                     "resolved_command": resolved_cmd0,
+                    "effective_command": effective_cmd,
+                    "unwrap_reason": unwrap_reason,
+                    "npx_pre_resolution": npx_meta,
                     "resolved_command_sha256": resolved_sha256,
                     "augmented_path": augment_path,
                     "package_identity": live_identity,
                     "locked_server": server_lock.server_id if server_lock else None,
+                    "lockfile_path": str(resolved_lock_path) if resolved_lock_path else None,
+                    "lockfile_discovery_source": lockfile_source,
                 },
             )
             await bus.publish(start_event)
@@ -696,58 +862,104 @@ async def run_proxy(
             await bus.publish(os_event)
             telemetry.record(os_event)
 
-            # Connect client stdin / stdout pipes
-            if stdin_reader_override:
-                client_reader = stdin_reader_override
-            else:
-                client_reader = asyncio.StreamReader()
-                reader_proto = asyncio.StreamReaderProtocol(client_reader)
-                read_transport, _ = await loop.connect_read_pipe(lambda: reader_proto, sys.stdin.buffer)
+            if enforce and fail_mode == "fail-closed" and enable_trace and tracing_status != "active":
+                _trigger_fail_closed(tracing_reason or "startup_tracing_not_active")
 
-            if stdout_writer_override:
-                client_writer = stdout_writer_override
-            else:
-                w_transport, w_protocol = await loop.connect_write_pipe(
-                    _ClientOutputProtocol, sys.stdout.buffer
-                )
-                client_writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
+            if not enforcement_failed:
+                # Connect client stdin / stdout pipes
+                if stdin_reader_override:
+                    client_reader = stdin_reader_override
+                else:
+                    import io
+                    import stat
+                    client_reader = asyncio.StreamReader()
+                    st = None
+                    stdin_fd = None
+                    try:
+                        stdin_fd = sys.stdin.buffer.fileno()
+                        st = os.fstat(stdin_fd)
+                    except (io.UnsupportedOperation, AttributeError):
+                        st = None
+                    except (OSError, ValueError) as exc:
+                        _incomplete("client stdin", exc)
+                        client_reader.feed_eof()
+                        st = "eof"
 
-            writer_task = start_task(child_stdin_writer(stdin_queue, child_proc.stdin))
-            c2s_task = start_task(client_to_server_pump(
-                client_reader, stdin_queue, monitor, stop_event,
-                enforcer=enforcer, client_writer=client_writer,
-            ))
-            s2c_task = start_task(server_to_client_pump(
-                child_proc.stdout, client_writer, monitor, stop_event, enforcer=enforcer,
-            ))
-            start_task(wait_for_root_exit(child_proc))
-            signal_task = start_task(stop_event.wait())
+                    if st == "eof":
+                        pass
+                    elif st is not None and stat.S_ISREG(st.st_mode):
+                        async def _pump_regular_stdin() -> None:
+                            try:
+                                while not stop_event.is_set():
+                                    chunk = await asyncio.to_thread(os.read, stdin_fd, 65536)
+                                    if not chunk:
+                                        break
+                                    client_reader.feed_data(chunk)
+                            except OSError as exc:
+                                _incomplete("client stdin", exc)
+                            finally:
+                                client_reader.feed_eof()
+                        start_task(_pump_regular_stdin())
+                    elif st is not None and stat.S_ISCHR(st.st_mode) and not os.isatty(stdin_fd):
+                        # Non-tty character devices (notably /dev/null on macOS kqueue)
+                        # cannot be registered with loop.connect_read_pipe; treat as immediate EOF.
+                        client_reader.feed_eof()
+                    else:
+                        reader_proto = asyncio.StreamReaderProtocol(client_reader)
+                        try:
+                            read_transport, _ = await loop.connect_read_pipe(
+                                lambda: reader_proto, sys.stdin.buffer
+                            )
+                        except (OSError, ValueError) as exc:
+                            _incomplete("client stdin", exc)
+                            client_reader.feed_eof()
 
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            check_results(done)
-            if c2s_task in done and not stop_event.is_set():
-                # FIFO sentinel bounds both draining queued bytes and stopping the writer.
-                stdin_queue.put_nowait(None)
-                done, _ = await asyncio.wait(
-                    [writer_task, signal_task], timeout=STDIN_FLUSH_TIMEOUT,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    _incomplete("child stdin flush", "deadline expired")
+                if stdout_writer_override:
+                    client_writer = stdout_writer_override
+                else:
+                    w_transport, w_protocol = await loop.connect_write_pipe(
+                        _ClientOutputProtocol, sys.stdout.buffer
+                    )
+                    client_writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
+
+                writer_task = start_task(child_stdin_writer(
+                    stdin_queue, child_proc.stdin, lambda: enforcement_failed
+                ))
+                c2s_task = start_task(client_to_server_pump(
+                    client_reader, stdin_queue, monitor, stop_event,
+                    enforcer=enforcer, client_writer=client_writer,
+                ))
+                s2c_task = start_task(server_to_client_pump(
+                    child_proc.stdout, client_writer, monitor, stop_event, enforcer=enforcer,
+                ))
+                start_task(wait_for_root_exit(child_proc))
+                signal_task = start_task(stop_event.wait())
+
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 check_results(done)
-                if child_proc.stdin is not None:
-                    _close("child stdin", child_proc.stdin.close)
+                if c2s_task in done and not stop_event.is_set():
+                    # FIFO sentinel bounds both draining queued bytes and stopping the writer.
+                    stdin_queue.put_nowait(None)
+                    done, _ = await asyncio.wait(
+                        [writer_task, signal_task], timeout=STDIN_FLUSH_TIMEOUT,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        _incomplete("child stdin flush", "deadline expired")
+                    check_results(done)
+                    if child_proc.stdin is not None:
+                        _close("child stdin", child_proc.stdin.close)
 
-            # Preserve a bounded opportunity to relay responses after EOF or root exit.
-            grace_deadline = loop.time() + grace_period
-            if not s2c_task.done() and sig_received is None:
-                done, _ = await asyncio.wait(
-                    [s2c_task, signal_task], timeout=grace_period,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done:
-                    _incomplete("child stdout flush", "deadline expired")
-            check_results({task for task in tasks if task.done()})
+                # Preserve a bounded opportunity to relay responses after EOF or root exit.
+                grace_deadline = loop.time() + grace_period
+                if not s2c_task.done() and sig_received is None:
+                    done, _ = await asyncio.wait(
+                        [s2c_task, signal_task], timeout=grace_period,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        _incomplete("child stdout flush", "deadline expired")
+                check_results({task for task in tasks if task.done()})
 
         finally:
             failure = sys.exc_info()[1]
@@ -763,9 +975,48 @@ async def run_proxy(
                 if child_proc is not None and child_proc.returncode is not None:
                     exit_code = child_proc.returncode
 
-        # Check for uninstrumented descendant processes (Item 5)
+        # Check for uninstrumented descendant processes or telemetry loss (Item 5, D1b, Mandatory Telemetry Fix, R2)
+        dropped_total = 0
         if tracer_server:
-            uninstrumented = tracer_server.get_uninstrumented_descendants(grace_period=0.5)
+            _finalize_tracer_drain()
+            uninstrumented = tracer_server.get_uninstrumented_descendants(grace_period=0.0)
+            dropped_total = getattr(tracer_server, "total_dropped_records", 0)
+            pid_degraded = getattr(tracer_server, "pid_tracking_degraded", False)
+            if tracing_status == "active" and (uninstrumented or dropped_total > 0 or pid_degraded):
+                partial_reason = (
+                    "descendant_uninstrumented"
+                    if uninstrumented
+                    else ("pid_tracking_capacity_exceeded" if pid_degraded else "telemetry_loss_possible_uninstrumented_descendant")
+                )
+                tracing_status = "partial"
+                partial_evt = BehavioralEvent(
+                    event="os_tracing_status",
+                    session_id=session_id,
+                    server_id=eff_server_id,
+                    kind=KIND_OS_TRACING,
+                    timestamp=time.time(),
+                    source="monitor",
+                    evidence_tier="observed",
+                    payload={
+                        "status": "partial",
+                        "reason": partial_reason,
+                        "backend": "interposition",
+                        "uninstrumented_pids": [u_pid for u_pid, _ in uninstrumented],
+                        "dropped_records": dropped_total,
+                    },
+                )
+                bus.publish_sync(partial_evt)
+                telemetry.record(partial_evt)
+                if enforce and fail_mode == "fail-closed" and enable_trace and (
+                    dropped_total > 0 or uninstrumented or pid_degraded or tracing_status != "active" or enforcement_failed
+                ):
+                    if not enforcement_failed:
+                        reason = (
+                            "descendant_uninstrumented"
+                            if uninstrumented
+                            else ("pid_tracking_capacity_exceeded" if pid_degraded else ("native_telemetry_loss" if dropped_total > 0 else (tracing_reason or "tracing_not_active")))
+                        )
+                        _trigger_fail_closed(reason)
             for u_pid, u_path in uninstrumented:
                 b_evt = BehavioralEvent(
                     event="blind_spot",
@@ -811,6 +1062,9 @@ async def run_proxy(
                 approved_state=approved_state,
             )
 
+        if enforcement_failed:
+            exit_code = 2
+
         # Emit session end event
         end_event = BehavioralEvent(
             event="session_end",
@@ -823,6 +1077,9 @@ async def run_proxy(
             payload={
                 "exit_code": exit_code,
                 "sig": sig_received,
+                "os_tracing_final": tracing_status,
+                "dropped_records": dropped_total,
+                "telemetry_complete": False,
             },
         )
         await bus.publish(end_event)
@@ -831,16 +1088,7 @@ async def run_proxy(
         return exit_code
     finally:
         if tracer_server is not None:
-            if (
-                child_proc is not None
-                and child_proc.returncode is not None
-                and hasattr(tracer_server, "drain_once")
-            ):
-                _close("tracer drain", tracer_server.drain_once)
-            # Stop reading before close so a sender cannot prolong close by refilling the socket.
-            tracer_server._stopped = True
-            _close("tracer", tracer_server.close)
-            _incomplete("tracer telemetry", "possible loss of unread datagrams at shutdown")
+            _finalize_tracer_drain()
             if os.path.lexists(tracer_server.sock_path):
                 _incomplete("tracer", "socket path still exists")
         if monitor is not None:

@@ -1,42 +1,261 @@
-
 name: publish
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: "Completed release-candidate.yml workflow run ID"
+        required: true
+        type: string
+      candidate_artifact_id:
+        description: "Exact artifact ID from the release-candidate.yml run"
+        required: true
+        type: string
+      expected_commit:
+        description: "Expected 40-character candidate commit SHA"
+        required: true
+        type: string
+      expected_version:
+        description: "Expected package version (must match provenance.json and server.json)"
+        required: true
+        type: string
+      expected_wheel_sha256:
+        description: "Validated Python wheel SHA-256"
+        required: true
+        type: string
+      expected_sdist_sha256:
+        description: "Validated Python sdist SHA-256"
+        required: true
+        type: string
+      expected_npm_sha256:
+        description: "Validated npm tarball SHA-256"
+        required: true
+        type: string
+      six_server_acceptance_report:
+        description: "Reference/URL to the six-server acceptance report for these exact artifact hashes"
+        required: true
+        type: string
+      acceptance_verdict:
+        description: "Final acceptance verdict (must be exactly GO)"
+        required: true
+        type: string
+      owner_approval:
+        description: "Explicit owner + independent review approval token (must be APPROVED)"
+        required: true
+        type: string
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
+  verify-candidate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_name: ${{ steps.verify-run.outputs.artifact_name }}
+
+    steps:
+      - name: Validate required inputs
+        env:
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_ARTIFACT_ID: ${{ inputs.candidate_artifact_id }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_WHEEL_SHA256: ${{ inputs.expected_wheel_sha256 }}
+          EXPECTED_SDIST_SHA256: ${{ inputs.expected_sdist_sha256 }}
+          EXPECTED_NPM_SHA256: ${{ inputs.expected_npm_sha256 }}
+          ACCEPTANCE_REPORT: ${{ inputs.six_server_acceptance_report }}
+          ACCEPTANCE_VERDICT: ${{ inputs.acceptance_verdict }}
+          OWNER_APPROVAL: ${{ inputs.owner_approval }}
+        run: |
+          [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "Invalid candidate_run_id" >&2; exit 1; }
+          [[ "$CANDIDATE_ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "Invalid candidate_artifact_id" >&2; exit 1; }
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid expected_commit" >&2; exit 1; }
+          [[ -n "$EXPECTED_VERSION" ]] || { echo "Missing expected_version" >&2; exit 1; }
+          for h in "$EXPECTED_WHEEL_SHA256" "$EXPECTED_SDIST_SHA256" "$EXPECTED_NPM_SHA256"; do
+            [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256 hash: $h" >&2; exit 1; }
+          done
+          [[ -n "${ACCEPTANCE_REPORT// }" ]] || { echo "Missing six_server_acceptance_report" >&2; exit 1; }
+          [[ "$ACCEPTANCE_VERDICT" == "GO" ]] || { echo "Rejected: acceptance_verdict must be GO, got '$ACCEPTANCE_VERDICT'" >&2; exit 1; }
+          [[ "$OWNER_APPROVAL" == "APPROVED" ]] || { echo "Rejected: owner_approval must be APPROVED, got '$OWNER_APPROVAL'" >&2; exit 1; }
+
+      - name: Verify candidate workflow run and artifact identity
+        id: verify-run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_ARTIFACT_ID: ${{ inputs.candidate_artifact_id }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          RUN_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN_ID}")
+          ARTS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN_ID}/artifacts")
+          ARTIFACT_NAME=$(python3 - <<'PY' "$RUN_JSON" "$ARTS_JSON"
+          import json, os, sys
+          run = json.loads(sys.argv[1])
+          arts = json.loads(sys.argv[2]).get("artifacts", [])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          commit = os.environ["EXPECTED_COMMIT"]
+          art_id = int(os.environ["CANDIDATE_ARTIFACT_ID"])
+
+          if run.get("repository", {}).get("full_name") != repo:
+              raise SystemExit(f"Run belongs to wrong repository: {run.get('repository', {}).get('full_name')}")
+          if run.get("path") != ".github/workflows/release-candidate.yml":
+              raise SystemExit(f"Run is not from release-candidate.yml: {run.get('path')}")
+          if run.get("status") != "completed" or run.get("conclusion") != "success":
+              raise SystemExit(f"Candidate run not successful: status={run.get('status')} conclusion={run.get('conclusion')}")
+          if run.get("head_sha") != commit:
+              raise SystemExit(f"Run commit {run.get('head_sha')} != expected {commit}")
+
+          matches = [a for a in arts if a.get("id") == art_id and not a.get("expired")]
+          if len(matches) != 1:
+              raise SystemExit(f"Artifact id {art_id} not found or expired in run {os.environ['CANDIDATE_RUN_ID']}")
+          print(matches[0]["name"])
+          PY
+          )
+          echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Download candidate artifact bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.verify-run.outputs.artifact_name }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
+
+      - name: Verify downloaded provenance and artifact SHA-256 hashes
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_WHEEL_SHA256: ${{ inputs.expected_wheel_sha256 }}
+          EXPECTED_SDIST_SHA256: ${{ inputs.expected_sdist_sha256 }}
+          EXPECTED_NPM_SHA256: ${{ inputs.expected_npm_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, json, os
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          whls = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          tgzs = glob.glob("dist/*.tgz")
+          if len(whls) != 1 or len(sdists) != 1 or len(tgzs) != 1:
+              raise SystemExit(f"Unexpected artifact counts: whl={whls} sdist={sdists} tgz={tgzs}")
+
+          prov = json.load(open("dist/provenance.json"))
+          srv = json.load(open("dist/server.json"))
+          if prov.get("repository") != os.environ["GITHUB_REPOSITORY"]:
+              raise SystemExit("Provenance repository mismatch")
+          if str(prov.get("run_id")) != os.environ["CANDIDATE_RUN_ID"]:
+              raise SystemExit("Provenance run_id mismatch")
+          if prov.get("commit") != os.environ["EXPECTED_COMMIT"]:
+              raise SystemExit("Provenance commit mismatch")
+          if prov.get("version") != os.environ["EXPECTED_VERSION"] or srv.get("version") != os.environ["EXPECTED_VERSION"]:
+              raise SystemExit("Provenance/server.json version mismatch")
+
+          checks = [
+              (whls[0], os.environ["EXPECTED_WHEEL_SHA256"], "wheel"),
+              (sdists[0], os.environ["EXPECTED_SDIST_SHA256"], "sdist"),
+              (tgzs[0], os.environ["EXPECTED_NPM_SHA256"], "npm"),
+          ]
+          for path, expected, label in checks:
+              actual = sha256(path)
+              if actual != expected:
+                  raise SystemExit(f"{label} SHA-256 mismatch: {actual} != {expected}")
+          print("All candidate artifacts and provenance verified.")
+          PY
+
   publish-pypi:
+    needs: [verify-candidate]
     runs-on: ubuntu-latest
     environment: pypi
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
 
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-python@v6
+      - name: Download verified candidate bundle
+        uses: actions/download-artifact@v4
         with:
-          python-version: "3.12"
+          name: ${{ needs.verify-candidate.outputs.artifact_name }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
 
-      - name: Build
+      - name: Re-verify Python artifact hashes and check PyPI state
+        id: pypi-check
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_WHEEL_SHA256: ${{ inputs.expected_wheel_sha256 }}
+          EXPECTED_SDIST_SHA256: ${{ inputs.expected_sdist_sha256 }}
         run: |
-          python -m pip install build
-          python -m build
+          mkdir -p pypi-dist
+          cp dist/*.whl dist/*.tar.gz pypi-dist/
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, hashlib, json, os, urllib.error, urllib.request
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
 
-      - name: Publish to PyPI
+          whl = glob.glob("pypi-dist/*.whl")[0]
+          sdist = glob.glob("pypi-dist/*.tar.gz")[0]
+          exp_w = os.environ["EXPECTED_WHEEL_SHA256"]
+          exp_s = os.environ["EXPECTED_SDIST_SHA256"]
+          if sha256(whl) != exp_w or sha256(sdist) != exp_s:
+              raise SystemExit("Local PyPI artifact hash mismatch")
+
+          ver = os.environ["EXPECTED_VERSION"]
+          url = f"https://pypi.org/pypi/mcp-behave/{ver}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  data = json.load(resp)
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  print("already_published=false")
+                  raise SystemExit(0)
+              raise
+
+          digests = {u.get("packagetype"): u.get("digests", {}).get("sha256") for u in data.get("urls", [])}
+          if digests.get("bdist_wheel") != exp_w or digests.get("sdist") != exp_s:
+              raise SystemExit(f"Existing PyPI {ver} hashes do not match validated candidate: {digests}")
+          print("already_published=true")
+          PY
+
+      - name: Publish validated artifacts to PyPI
+        if: ${{ steps.pypi-check.outputs.already_published != 'true' }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          skip-existing: true
+          packages-dir: pypi-dist
+          skip-existing: false
 
   publish-npm:
+    needs: [verify-candidate]
     runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - name: Download verified candidate bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify-candidate.outputs.artifact_name }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
 
       - uses: actions/setup-node@v6
         with:
@@ -44,30 +263,51 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
-      - name: Update npm
+      - name: Update npm for Trusted Publishing
         run: npm install -g npm@11
 
-      - name: Verify runtime
+      - name: Re-verify npm tarball hash and publish
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_NPM_SHA256: ${{ inputs.expected_npm_sha256 }}
         run: |
-          node --version
-          npm --version
+          TGZ=$(ls dist/*.tgz)
+          ACTUAL_SHA=$(sha256sum "$TGZ" | awk '{print $1}')
+          if [ "$ACTUAL_SHA" != "$EXPECTED_NPM_SHA256" ]; then
+            echo "npm tarball SHA-256 mismatch: $ACTUAL_SHA != $EXPECTED_NPM_SHA256" >&2
+            exit 1
+          fi
 
-      - name: Publish to npm
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-
-          if [ "$(npm view "mcp-behave@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
-            echo "Version $VERSION already exists on npm."
+          EXISTING_TARBALL=$(npm view "mcp-behave@${EXPECTED_VERSION}" dist.tarball 2>/dev/null || true)
+          if [ -n "$EXISTING_TARBALL" ]; then
+            curl -fsSL "$EXISTING_TARBALL" -o /tmp/existing-npm.tgz
+            EXISTING_SHA=$(sha256sum /tmp/existing-npm.tgz | awk '{print $1}')
+            if [ "$EXISTING_SHA" != "$EXPECTED_NPM_SHA256" ]; then
+              echo "Existing npm ${EXPECTED_VERSION} tarball hash $EXISTING_SHA != validated $EXPECTED_NPM_SHA256" >&2
+              exit 1
+            fi
+            echo "Validated npm version ${EXPECTED_VERSION} already published with matching SHA-256."
           else
-            npm publish --access public
+            npm publish "$TGZ" --access public
           fi
 
   publish-mcp-registry:
-    needs: [publish-pypi, publish-npm]
+    needs: [verify-candidate, publish-pypi, publish-npm]
     runs-on: ubuntu-latest
+    environment: mcp-registry
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - name: Download verified candidate bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify-candidate.outputs.artifact_name }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
 
       - uses: actions/setup-node@v6
         with:
@@ -86,30 +326,43 @@ jobs:
       - name: Authenticate with MCP Registry
         run: mcp-publisher login github-oidc
 
-      - name: Wait for package registries
+      - name: Verify both exact packages on registries
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_WHEEL_SHA256: ${{ inputs.expected_wheel_sha256 }}
+          EXPECTED_SDIST_SHA256: ${{ inputs.expected_sdist_sha256 }}
+          EXPECTED_NPM_SHA256: ${{ inputs.expected_npm_sha256 }}
         run: |
-          VERSION=$(python3 -c 'import json; print(json.load(open("server.json"))["version"])')
+          python3 - <<'PY'
+          import json, os
+          srv = json.load(open("dist/server.json"))
+          if srv.get("version") != os.environ["EXPECTED_VERSION"]:
+              raise SystemExit(f"server.json version {srv.get('version')} != {os.environ['EXPECTED_VERSION']}")
+          PY
 
-          for i in {1..30}; do
-            NPM_VER=$(npm view "mcp-behave@$VERSION" version 2>/dev/null || true)
-
-            PYPI_VER=$(curl -fsSL "https://pypi.org/pypi/mcp-behave/$VERSION/json" \
-              | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])" \
-              2>/dev/null || true)
-
-            echo "Attempt $i/30: Target=$VERSION npm=$NPM_VER PyPI=$PYPI_VER"
-
-            if [ "$NPM_VER" = "$VERSION" ] && [ "$PYPI_VER" = "$VERSION" ]; then
-              echo "Both packages are available."
-              exit 0
+          for i in $(seq 1 30); do
+            NPM_TB=$(npm view "mcp-behave@${EXPECTED_VERSION}" dist.tarball 2>/dev/null || true)
+            PYPI_OK=$(python3 - <<'PY' 2>/dev/null || true
+          import json, os, urllib.request
+          ver = os.environ["EXPECTED_VERSION"]
+          with urllib.request.urlopen(f"https://pypi.org/pypi/mcp-behave/{ver}/json", timeout=10) as r:
+              d = json.load(r)
+          dig = {u.get("packagetype"): u.get("digests", {}).get("sha256") for u in d.get("urls", [])}
+          print("ok" if dig.get("bdist_wheel") == os.environ["EXPECTED_WHEEL_SHA256"] and dig.get("sdist") == os.environ["EXPECTED_SDIST_SHA256"] else "")
+          PY
+          )
+            if [ -n "$NPM_TB" ] && [ "$PYPI_OK" = "ok" ]; then
+              curl -fsSL "$NPM_TB" -o /tmp/reg-npm.tgz
+              if [ "$(sha256sum /tmp/reg-npm.tgz | awk '{print $1}')" = "$EXPECTED_NPM_SHA256" ]; then
+                echo "Both registries serve the exact validated artifacts."
+                exit 0
+              fi
             fi
-
+            echo "Attempt $i/30 waiting for registry replication..."
             sleep 10
           done
-
-          echo "Error: Package replication timeout." >&2
+          echo "Error: Validated package replication timeout." >&2
           exit 1
 
-      - name: Publish to MCP Registry
-        run: mcp-publisher publish server.json
-
+      - name: Publish verified server.json to MCP Registry
+        run: mcp-publisher publish dist/server.json

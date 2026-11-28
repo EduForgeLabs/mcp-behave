@@ -23,6 +23,7 @@ from .events import (
     EVENT_UNIX_CONNECT,
     EVIDENCE_TIER_CORRELATED,
     EVIDENCE_TIER_OBSERVED,
+    KIND_TELEMETRY_DROP,
     SEVERITY_CRITICAL,
     SEVERITY_HIGH,
     SEVERITY_INFO,
@@ -101,12 +102,15 @@ class AttributionEngine:
         self._evicted_policy_overflow: bool = False
         self._last_eviction_ts: Optional[float] = None
         self._unparseable_gap_active: bool = False
+        self._telemetry_gap_active: bool = False
         self._last_gap_emit_ts: Dict[str, float] = {}
         self.evicted_stale_calls: int = 0
         self.evicted_overflow_calls: int = 0
         self.unparseable_protocol_messages: int = 0
         self.dropped_monitor_lines: int = 0
         self.dropped_observed_events: int = 0
+        self.telemetry_drop_events: int = 0
+        self.dropped_telemetry_records: int = 0
         self.incomplete_attribution: bool = False
 
     @staticmethod
@@ -188,11 +192,86 @@ class AttributionEngine:
         if gap_evt and self.on_event_fn:
             self.on_event_fn(gap_evt)
 
+    def _record_telemetry_loss_locked(
+        self,
+        *,
+        dropped_records: Optional[int],
+        source: str,
+        reason: str,
+        now: float,
+        emit_key: str,
+    ) -> Optional[BehavioralEvent]:
+        """Record native telemetry loss and return a rate-limited attribution_gap event (caller holds _lock)."""
+        has_known_count = isinstance(dropped_records, int) and not isinstance(dropped_records, bool) and dropped_records >= 0
+        if has_known_count:
+            self.telemetry_drop_events += 1
+            self.dropped_telemetry_records += dropped_records
+        self._telemetry_gap_active = True
+        self.incomplete_attribution = True
+        if not self._should_emit_gap_locked(emit_key, now):
+            return None
+        extra: Dict[str, Any] = {
+            "source": source,
+            "telemetry_drop_events": self.telemetry_drop_events,
+            "cumulative_dropped_records": self.dropped_telemetry_records,
+        }
+        if has_known_count:
+            extra["dropped_records"] = dropped_records
+            msg = (
+                f"Native telemetry loss detected ({dropped_records} record(s), "
+                f"source={source}, reason={reason}); runtime attribution coverage is incomplete."
+            )
+        else:
+            msg = (
+                f"Potential native telemetry loss at {source} ({reason}); "
+                "runtime attribution coverage is incomplete."
+            )
+        return self._build_incomplete_event(
+            reason,
+            msg,
+            timestamp=now,
+            extra=extra,
+        )
+
+    def record_telemetry_loss(
+        self,
+        dropped_records: Optional[int] = None,
+        *,
+        source: str = "tracer_socket",
+        reason: str = "buffer_backpressure",
+        now: Optional[float] = None,
+        emit_key: str = "telemetry_drop",
+    ) -> Optional[BehavioralEvent]:
+        """Mark attribution incomplete when native OS telemetry records are dropped or unverified."""
+        ts = now if now is not None else time.time()
+        gap_evt: Optional[BehavioralEvent] = None
+        with self._lock:
+            gap_evt = self._record_telemetry_loss_locked(
+                dropped_records=dropped_records,
+                source=source,
+                reason=reason,
+                now=ts,
+                emit_key=emit_key,
+            )
+        if gap_evt and self.on_event_fn:
+            self.on_event_fn(gap_evt)
+        return gap_evt
+
     def on_protocol_resync(self, *, trusted_boundary: bool = False) -> bool:
-        """Clear session uncertainty only at a demonstrably trustworthy lifecycle boundary with no active calls."""
+        """Clear protocol/eviction uncertainty at a trusted boundary; never clears native telemetry loss."""
         with self._lock:
             if not trusted_boundary or self._active_calls:
                 return False
+            had_recoverable_gap = (
+                self._unparseable_gap_active
+                or self._eviction_uncertainty_active
+                or self._evicted_read_only_ever
+                or self._evicted_closed_world_ever
+                or self._evicted_policy_overflow
+                or bool(self._evicted_read_only_tools)
+                or bool(self._evicted_closed_world_tools)
+                or self._last_eviction_ts is not None
+            )
             self._unparseable_gap_active = False
             self._eviction_uncertainty_active = False
             self._evicted_read_only_ever = False
@@ -201,7 +280,7 @@ class AttributionEngine:
             self._evicted_read_only_tools.clear()
             self._evicted_closed_world_tools.clear()
             self._last_eviction_ts = None
-            return True
+            return had_recoverable_gap and not self._telemetry_gap_active
 
     def _should_emit_gap_locked(self, reason: str, now: float) -> bool:
         """Rate-limit attribution_incomplete notifications per reason to prevent telemetry amplification."""
@@ -296,6 +375,9 @@ class AttributionEngine:
                 "evicted_overflow_calls": self.evicted_overflow_calls,
                 "unparseable_protocol_messages": self.unparseable_protocol_messages,
                 "dropped_observed_events": self.dropped_observed_events,
+                "telemetry_gap_active": self._telemetry_gap_active,
+                "telemetry_drop_events": self.telemetry_drop_events,
+                "dropped_telemetry_records": self.dropped_telemetry_records,
             }
 
     def on_tool_call_start(
@@ -442,6 +524,30 @@ class AttributionEngine:
         """
         violations: List[BehavioralEvent] = []
         now = event.timestamp or time.time()
+        if event.kind == KIND_TELEMETRY_DROP or event.event == "telemetry_drop":
+            gap_evt: Optional[BehavioralEvent] = None
+            with self._lock:
+                event.server_id = self.server_id
+                payload = event.payload or {}
+                raw_dropped = payload.get("dropped_records")
+                dropped = (
+                    raw_dropped
+                    if isinstance(raw_dropped, int) and not isinstance(raw_dropped, bool) and raw_dropped >= 0
+                    else None
+                )
+                src = str(payload.get("source") or "tracer_socket")
+                rsn = str(payload.get("reason") or "buffer_backpressure")
+                gap_evt = self._record_telemetry_loss_locked(
+                    dropped_records=dropped,
+                    source=src,
+                    reason=rsn,
+                    now=now,
+                    emit_key="telemetry_drop",
+                )
+            if gap_evt and self.on_event_fn:
+                self.on_event_fn(gap_evt)
+            return event, violations
+
         with self._lock:
             violations.extend(self._prune_stale_locked(now))
             self._prune_evicted_policies_locked(now)
@@ -453,11 +559,11 @@ class AttributionEngine:
                 or bool(self._evicted_read_only_tools)
                 or bool(self._evicted_closed_world_tools)
             )
-            degraded = has_eviction_uncertainty or self._unparseable_gap_active
+            degraded = has_eviction_uncertainty or self._unparseable_gap_active or self._telemetry_gap_active
 
             event.server_id = self.server_id
 
-            # 1. Single tool in flight -> Observed unless eviction or protocol-gap uncertainty exists
+            # 1. Single tool in flight -> Observed unless eviction or protocol/telemetry-gap uncertainty exists
             if len(active) == 1:
                 ctx = active[0]
                 event.current_tool = ctx.tool_name
@@ -469,6 +575,9 @@ class AttributionEngine:
                         event.payload["evicted_calls_active_risk"] = prior_evictions
                     if self._unparseable_gap_active:
                         event.payload["unparseable_protocol_messages"] = self.unparseable_protocol_messages
+                    if self._telemetry_gap_active:
+                        event.payload["telemetry_drop_events"] = self.telemetry_drop_events
+                        event.payload["dropped_telemetry_records"] = self.dropped_telemetry_records
                 else:
                     event.evidence_tier = EVIDENCE_TIER_OBSERVED
                 event.payload["current_tool"] = ctx.tool_name
@@ -497,6 +606,9 @@ class AttributionEngine:
                         event.payload["evicted_calls_active_risk"] = prior_evictions
                     if self._unparseable_gap_active:
                         event.payload["unparseable_protocol_messages"] = self.unparseable_protocol_messages
+                    if self._telemetry_gap_active:
+                        event.payload["telemetry_drop_events"] = self.telemetry_drop_events
+                        event.payload["dropped_telemetry_records"] = self.dropped_telemetry_records
 
                 for c in active:
                     trunc_evt = self._record_context_event_locked(c, event, now)
@@ -521,6 +633,9 @@ class AttributionEngine:
                         event.payload["evicted_calls_active_risk"] = prior_evictions
                     if self._unparseable_gap_active:
                         event.payload["unparseable_protocol_messages"] = self.unparseable_protocol_messages
+                    if self._telemetry_gap_active:
+                        event.payload["telemetry_drop_events"] = self.telemetry_drop_events
+                        event.payload["dropped_telemetry_records"] = self.dropped_telemetry_records
                 else:
                     event.evidence_tier = EVIDENCE_TIER_OBSERVED
                 event.payload["scope"] = "lifecycle"
