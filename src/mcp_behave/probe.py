@@ -1463,7 +1463,7 @@ async def _execute_probe_profile(
                 else:
                     pstats["runtime_errors"] += 1
 
-    # 3. Expected negative cases (never counted as positive tool execution)
+    # 3. Expected negative cases (never counted as positive tool execution; still subject to allow_mutations)
     for nc in profile.get("negative_cases") or []:
         if (_time.monotonic() - t_start) > max_duration_s:
             break
@@ -1474,6 +1474,11 @@ async def _execute_probe_profile(
         if not tmeta:
             pstats["negative_cases_failed"] += 1
             unsupported_set.add(tname)
+            continue
+        if not allow_mutations and not is_ro_fn(tmeta):
+            pstats["negative_cases_failed"] += 1
+            pstats["validation_rejected"] += 1
+            print(f"[probe-profile] skipping negative case for mutating tool '{tname}' (allow_mutations=false)", file=sys.stderr)
             continue
         _emit_trace_marker(trace_file, "CALL_START", tname)
         ok, res = await _call_with_timeout(session.call_tool(tname, nargs), f"profile negative {tname}", call_timeout)

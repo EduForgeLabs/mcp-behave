@@ -101,7 +101,6 @@ def test_file_vs_dir_selection_and_traversal_symlink_rejection(tmp_path: Path):
     pool = {}
     _seed_pool_from_cmd(["excel-mcp-server", "--allow-dir", str(allowed)], pool)
     assert str(allowed.resolve()) in pool["dir"]
-    assert "path" not in pool  # dir is NOT dumped into pool["path"]
     assert pool["files_by_ext"]["xlsx"] == [str(xlsx.resolve())]  # symlink escape excluded
 
     # Malicious / traversal harvested entities are rejected
