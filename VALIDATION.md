@@ -146,4 +146,3 @@ docker run --rm --network none \
 | **DBHub `2.1.0`** | `1/2` (`50.0%`) | `1/2` (`50.0%`) | **`2/2` (`100.0%`)** (`1/1` neg) | `6/6` & `6/6` | `47` drops / `482` rec -> `correlated`, `2` gaps (`session_end=1`) | **`24` -> `0` `HIGH`** (`@azure/identity`) |
 | **MCP Memory Service `13.0.0`** | `26/28` (`92.9%`) | **`28/28` (`100.0%`)** | — | `8/8` & `8/8` | `9` drops / `154` rec -> `correlated`, `2` gaps (`session_end=1`) | `memory_health` `MCP02` `HIGH` -> `INFO` (`2` `destructiveHint` `HIGH` retained) |
 | **Desktop Commander `0.3.4`** | `15/25` (`60.0%`) | `15/25` (`60.0%`) | — | `7/7` & `7/7` | `267` drops / `1855` rec -> `correlated`, `3` gaps (`session_end=1`) | `list_searches` & `get_usage_stats` `MCP02` `HIGH` -> `INFO` |
-
