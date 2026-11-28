@@ -593,6 +593,14 @@ async def run_proxy(
                     os.killpg(child_proc.pid, sig)
                 except ProcessLookupError:
                     pass
+                except PermissionError as exc:
+                    if child_proc.returncode is None:
+                        try:
+                            child_proc.send_signal(sig)
+                        except ProcessLookupError:
+                            pass
+                        except OSError as inner_exc:
+                            _incomplete("signal forwarding", inner_exc)
                 except OSError as exc:
                     _incomplete("signal forwarding", exc)
 
@@ -610,11 +618,39 @@ async def run_proxy(
             child_proc, resolved_cmd0, resolved_sha256 = await asyncio.shield(spawn_task)
 
             if tracer_server:
-                handshake_ok = await tracer_server.wait_for_pid_handshake(child_proc.pid, timeout=0.5)
+                try:
+                    hs_timeout = float(os.environ.get("MCP_BEHAVE_HANDSHAKE_TIMEOUT", "1.5"))
+                except ValueError:
+                    hs_timeout = 1.5
+                hs_timeout = max(0.1, min(10.0, hs_timeout))
+                handshake_ok = await tracer_server.wait_for_pid_handshake(child_proc.pid, timeout=hs_timeout)
                 if handshake_ok:
                     tracing_status = "active"
                     tracing_reason = "handshake_confirmed"
                 else:
+                    def _on_late_ready(late_pid: int) -> None:
+                        if late_pid != child_proc.pid:
+                            return
+                        late_evt = BehavioralEvent(
+                            event="os_tracing_status",
+                            session_id=session_id,
+                            server_id=eff_server_id,
+                            kind=KIND_OS_TRACING,
+                            timestamp=time.time(),
+                            source="monitor",
+                            evidence_tier="observed",
+                            payload={
+                                "status": "partial",
+                                "reason": "late_handshake_confirmed",
+                                "backend": "interposition",
+                                "pid": late_pid,
+                                "initial_blind_spot": True,
+                            },
+                        )
+                        bus.publish_sync(late_evt)
+                        telemetry.record(late_evt)
+
+                    tracer_server.on_late_handshake_fn = _on_late_ready
                     blind_spot_evt = BehavioralEvent(
                         event="blind_spot",
                         session_id=session_id,
@@ -703,9 +739,41 @@ async def run_proxy(
             if stdin_reader_override:
                 client_reader = stdin_reader_override
             else:
+                import stat
                 client_reader = asyncio.StreamReader()
-                reader_proto = asyncio.StreamReaderProtocol(client_reader)
-                read_transport, _ = await loop.connect_read_pipe(lambda: reader_proto, sys.stdin.buffer)
+                try:
+                    stdin_fd = sys.stdin.buffer.fileno()
+                    st = os.fstat(stdin_fd)
+                except (OSError, ValueError, AttributeError) as exc:
+                    _incomplete("client stdin", exc)
+                    client_reader.feed_eof()
+                else:
+                    if stat.S_ISREG(st.st_mode):
+                        async def _pump_regular_stdin() -> None:
+                            try:
+                                while not stop_event.is_set():
+                                    chunk = await asyncio.to_thread(os.read, stdin_fd, 65536)
+                                    if not chunk:
+                                        break
+                                    client_reader.feed_data(chunk)
+                            except OSError as exc:
+                                _incomplete("client stdin", exc)
+                            finally:
+                                client_reader.feed_eof()
+                        start_task(_pump_regular_stdin())
+                    elif stat.S_ISCHR(st.st_mode) and not os.isatty(stdin_fd):
+                        # Non-tty character devices (notably /dev/null on macOS kqueue)
+                        # cannot be registered with loop.connect_read_pipe; treat as immediate EOF.
+                        client_reader.feed_eof()
+                    else:
+                        reader_proto = asyncio.StreamReaderProtocol(client_reader)
+                        try:
+                            read_transport, _ = await loop.connect_read_pipe(
+                                lambda: reader_proto, sys.stdin.buffer
+                            )
+                        except (OSError, ValueError) as exc:
+                            _incomplete("client stdin", exc)
+                            client_reader.feed_eof()
 
             if stdout_writer_override:
                 client_writer = stdout_writer_override
