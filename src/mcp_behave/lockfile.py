@@ -266,39 +266,76 @@ class Lockfile:
         )
 
 
-def find_lockfile(start_path: Optional[str | Path] = None) -> Optional[Path]:
-    """Auto-discover mcp-behave.lock.json or mcp-behave.lock by checking start_path and traversing parent dirs to git root."""
-    current = Path(start_path or Path.cwd()).resolve()
-    if current.is_file():
-        current = current.parent
+def find_lockfile_with_source(start_path: Optional[str | Path] = None) -> Tuple[Optional[Path], str]:
+    """Discover a project-local lockfile with a strict project boundary.
 
-    while True:
-        candidate_json = current / DEFAULT_M3_LOCKFILE_NAME
-        if candidate_json.is_file():
-            return candidate_json
-        candidate_lock = current / DEFAULT_LOCKFILE_NAME
-        if candidate_lock.is_file():
-            return candidate_lock
+    Checks `start_path` (or cwd) first. Only walks parent directories if `start_path`
+    lies inside a Git working tree, stopping at the `.git` root and never searching
+    unrelated ancestor directories or `$HOME` from a non-project directory.
+    """
+    start = Path(start_path or Path.cwd()).resolve()
+    if start.is_file():
+        start = start.parent
+    home = Path.home().resolve()
 
-        # Stop at git root or filesystem root
-        if (current / ".git").exists() or current.parent == current:
+    # 1. Always check the immediate working directory first
+    for fname in (DEFAULT_M3_LOCKFILE_NAME, DEFAULT_LOCKFILE_NAME):
+        cand = start / fname
+        if cand.is_file():
+            return cand, "cwd"
+
+    # 2. Only traverse upward if we are inside a Git repository (and stop at .git)
+    if (start / ".git").exists():
+        return None, "none"
+
+    probe = start.parent
+    git_root: Optional[Path] = None
+    while probe != probe.parent:
+        if probe == home and not (home / ".git").exists():
             break
-        current = current.parent
+        if (probe / ".git").exists():
+            git_root = probe
+            break
+        probe = probe.parent
 
-    return None
+    if git_root is None:
+        return None, "none"
+
+    cur = start.parent
+    while True:
+        for fname in (DEFAULT_M3_LOCKFILE_NAME, DEFAULT_LOCKFILE_NAME):
+            cand = cur / fname
+            if cand.is_file():
+                return cand, "project_git_root"
+        if cur == git_root or cur == cur.parent:
+            break
+        cur = cur.parent
+
+    return None, "none"
+
+
+def find_lockfile(start_path: Optional[str | Path] = None) -> Optional[Path]:
+    """Auto-discover mcp-behave.lock.json or mcp-behave.lock within project boundaries."""
+    found, _ = find_lockfile_with_source(start_path)
+    return found
 
 
 def load_lockfile(path: Optional[str | Path] = None) -> Any:
-    """Load and parse lockfile from path, or via auto-discovery.
+    """Load and parse lockfile from path, or via bounded project-local discovery.
 
     Returns:
         - `Lockfile` object for v2/multi-server JSON lockfiles (`mcp-behave.lock.json`).
         - `Dict[str, Any]` for legacy behavioral lockfiles (`mcp-behave.lock`).
-        - `None` if file does not exist or cannot be parsed.
+        - `None` if no lockfile exists (when `path` is None) or if loading fails.
     """
-    target_path = Path(path).resolve() if path else find_lockfile()
-    if not target_path or not target_path.is_file():
-        return None
+    if path is not None:
+        target_path = Path(path).resolve()
+        if not target_path.is_file():
+            return None
+    else:
+        target_path, _ = find_lockfile_with_source()
+        if not target_path or not target_path.is_file():
+            return None
 
     try:
         with open(target_path, "r", encoding="utf-8") as f:
