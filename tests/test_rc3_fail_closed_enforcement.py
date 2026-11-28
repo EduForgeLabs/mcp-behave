@@ -452,3 +452,241 @@ for line in sys.stdin:
     j = list((tmp_path / "st" / "sessions").glob("*.jsonl"))[0]
     raw_events = j.read_text()
     assert "secret_exposure" in raw_events or "canary" in raw_events.lower()
+
+
+def test_r1_child_stdin_writer_aborts_queued_writes_on_enforcement_failure_and_preserves_graceful_eof():
+    """R1: child_stdin_writer checks should_abort before writer.write() without breaking graceful EOF drain."""
+    from mcp_behave.wrap import _BoundedByteQueue, child_stdin_writer
+
+    class RecordingWriter:
+        def __init__(self):
+            self.written = []
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            pass
+
+    async def run():
+        # 1. Enforcement failure injected between queue insertion and writer resumption
+        q1 = _BoundedByteQueue()
+        w1 = RecordingWriter()
+        aborted = False
+        task1 = asyncio.create_task(child_stdin_writer(q1, w1, should_abort=lambda: aborted))
+        await q1.put(b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}\n')
+        aborted = True
+        await task1
+        assert w1.written == []
+        assert q1.qsize == 0
+
+        # 2. Normal graceful EOF draining (should_abort stays False)
+        q2 = _BoundedByteQueue()
+        w2 = RecordingWriter()
+        task2 = asyncio.create_task(child_stdin_writer(q2, w2, should_abort=lambda: False))
+        await q2.put(b'{"jsonrpc":"2.0","id":2,"method":"tools/call"}\n')
+        q2.put_nowait(None)
+        await task2
+        assert w2.written == [b'{"jsonrpc":"2.0","id":2,"method":"tools/call"}\n']
+
+    asyncio.run(run())
+
+
+def test_r2_final_drain_drop_and_uninstrumented_descendant_affect_verdict(tmp_path: Path, monkeypatch):
+    """R2: telemetry drops and uninstrumented descendants discovered during final drain produce rc=2 and accurate session_end."""
+    forwarded = tmp_path / "forwarded.log"
+    srv = _write_recording_server(tmp_path, forwarded)
+    lock_path = _make_lockfile(tmp_path, [sys.executable, str(srv)])
+
+    # Case A: ! DROPPED emitted during final drain_once()
+    class FakeTracerDropOnDrain:
+        total_dropped_records = 0
+        total_drop_events = 0
+        pid_reuse_detected = False
+        pid_tracking_degraded = False
+        sock_path = str(tmp_path / "s1.sock")
+        drain_calls = 0
+
+        def __init__(self, on_event_fn=None, **kw):
+            self.on_event_fn = on_event_fn
+
+        def start(self):
+            return {"MCP_BEHAVE_SOCK": self.sock_path}
+
+        async def wait_for_pid_handshake(self, pid, timeout=1.5):
+            return True
+
+        def get_uninstrumented_descendants(self, grace_period=0.5):
+            return []
+
+        def drain_once(self):
+            FakeTracerDropOnDrain.drain_calls += 1
+            self.total_dropped_records = 1
+            self.total_drop_events = 1
+            self.on_event_fn(
+                BehavioralEvent(
+                    event="telemetry_drop",
+                    kind=KIND_TELEMETRY_DROP,
+                    source="interposition",
+                    severity=SEVERITY_HIGH,
+                    payload={"dropped_records": 1, "reason": "buffer_backpressure"},
+                )
+            )
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mcp_behave.wrap.TracerServer", FakeTracerDropOnDrain)
+    monkeypatch.setattr("mcp_behave.wrap.get_tracer_environment", lambda *a, **kw: ({"MCP_BEHAVE_TEST": "1"}, None))
+
+    async def run_drop_drain():
+        cr = asyncio.StreamReader()
+        cr.feed_data(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        cr.feed_eof()
+        return await run_proxy(
+            server_cmd=[sys.executable, str(srv)],
+            server_id="s",
+            lockfile_path=str(lock_path),
+            enforce=True,
+            fail_mode="fail-closed",
+            enable_trace=True,
+            enable_reverify=False,
+            state_dir=str(tmp_path / "st_a"),
+            stdin_reader_override=cr,
+            stdout_writer_override=_MockWriter(),
+        )
+
+    assert asyncio.run(run_drop_drain()) == 2
+    assert FakeTracerDropOnDrain.drain_calls == 1
+    j_a = list((tmp_path / "st_a" / "sessions").glob("*.jsonl"))[0]
+    end_a = [json.loads(ln)["payload"] for ln in j_a.read_text().splitlines() if json.loads(ln).get("kind") == "session_end"][0]
+    assert end_a["exit_code"] == 2
+    assert end_a["os_tracing_final"] == "partial"
+    assert end_a["dropped_records"] == 1
+    assert end_a["telemetry_complete"] is False
+
+    # Case B: Uninstrumented descendant discovered during final drain_once()
+    class FakeTracerChildOnDrain:
+        total_dropped_records = 0
+        total_drop_events = 0
+        pid_reuse_detected = False
+        pid_tracking_degraded = False
+        sock_path = str(tmp_path / "s2.sock")
+        drain_calls = 0
+
+        def __init__(self, **kw):
+            self.spawned_pids = {}
+            self.instrumented_pids = set()
+
+        def start(self):
+            return {"MCP_BEHAVE_SOCK": self.sock_path}
+
+        async def wait_for_pid_handshake(self, pid, timeout=1.5):
+            return True
+
+        def drain_once(self):
+            FakeTracerChildOnDrain.drain_calls += 1
+            self.spawned_pids[99999] = ("/tmp/uninstrumented_on_drain", 0.0)
+            return True
+
+        def get_uninstrumented_descendants(self, grace_period=0.5):
+            return [(pid, path) for pid, (path, _) in self.spawned_pids.items() if pid not in self.instrumented_pids]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mcp_behave.wrap.TracerServer", FakeTracerChildOnDrain)
+
+    async def run_child_drain():
+        cr = asyncio.StreamReader()
+        cr.feed_data(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        cr.feed_eof()
+        return await run_proxy(
+            server_cmd=[sys.executable, str(srv)],
+            server_id="s",
+            lockfile_path=str(lock_path),
+            enforce=True,
+            fail_mode="fail-closed",
+            enable_trace=True,
+            enable_reverify=False,
+            state_dir=str(tmp_path / "st_b"),
+            stdin_reader_override=cr,
+            stdout_writer_override=_MockWriter(),
+        )
+
+    assert asyncio.run(run_child_drain()) == 2
+    assert FakeTracerChildOnDrain.drain_calls == 1
+    j_b = list((tmp_path / "st_b" / "sessions").glob("*.jsonl"))[0]
+    end_b = [json.loads(ln)["payload"] for ln in j_b.read_text().splitlines() if json.loads(ln).get("kind") == "session_end"][0]
+    assert end_b["exit_code"] == 2
+    assert end_b["os_tracing_final"] == "partial"
+    assert end_b["dropped_records"] == 0
+    assert end_b["telemetry_complete"] is False
+
+
+def test_pid_tracking_capacity_exceeded_triggers_fail_closed(tmp_path: Path, monkeypatch):
+    """tracer_coverage_limited (pid_tracking_capacity_exceeded) degrades coverage and triggers fail-closed."""
+    forwarded = tmp_path / "forwarded.log"
+    srv = _write_recording_server(tmp_path, forwarded)
+    lock_path = _make_lockfile(tmp_path, [sys.executable, str(srv)])
+
+    class FakeTracerCapExceeded:
+        total_dropped_records = 0
+        total_drop_events = 0
+        pid_reuse_detected = False
+        pid_tracking_degraded = True
+        sock_path = str(tmp_path / "s3.sock")
+
+        def __init__(self, on_event_fn=None, **kw):
+            self.on_event_fn = on_event_fn
+
+        def start(self):
+            return {"MCP_BEHAVE_SOCK": self.sock_path}
+
+        async def wait_for_pid_handshake(self, pid, timeout=1.5):
+            return True
+
+        def get_uninstrumented_descendants(self, grace_period=0.5):
+            return []
+
+        def drain_once(self):
+            self.on_event_fn(
+                BehavioralEvent(
+                    event="tracer_coverage_limited",
+                    kind="blind_spot",
+                    source="monitor",
+                    severity=SEVERITY_HIGH,
+                    payload={"status": "degraded", "reason": "pid_tracking_capacity_exceeded"},
+                )
+            )
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mcp_behave.wrap.TracerServer", FakeTracerCapExceeded)
+    monkeypatch.setattr("mcp_behave.wrap.get_tracer_environment", lambda *a, **kw: ({"MCP_BEHAVE_TEST": "1"}, None))
+
+    async def run():
+        cr = asyncio.StreamReader()
+        cr.feed_data(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+        cr.feed_eof()
+        return await run_proxy(
+            server_cmd=[sys.executable, str(srv)],
+            server_id="s",
+            lockfile_path=str(lock_path),
+            enforce=True,
+            fail_mode="fail-closed",
+            enable_trace=True,
+            enable_reverify=False,
+            state_dir=str(tmp_path / "st_cap"),
+            stdin_reader_override=cr,
+            stdout_writer_override=_MockWriter(),
+        )
+
+    assert asyncio.run(run()) == 2
+    j = list((tmp_path / "st_cap" / "sessions").glob("*.jsonl"))[0]
+    end_ev = [json.loads(ln)["payload"] for ln in j.read_text().splitlines() if json.loads(ln).get("kind") == "session_end"][0]
+    assert end_ev["exit_code"] == 2
+    assert end_ev["os_tracing_final"] == "partial"

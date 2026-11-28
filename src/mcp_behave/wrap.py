@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from .bus import EventBus
 from .attribution import AttributionEngine
@@ -75,16 +75,20 @@ def send_macos_notification(title: str, message: str) -> None:
 async def child_stdin_writer(
     queue: asyncio.Queue[Optional[bytes]],
     writer: asyncio.StreamWriter,
+    should_abort: Optional[Callable[[], bool]] = None,
 ) -> None:
     """Single serialized writer for child stdin.
 
     All client messages and proxy probes flow through this queue,
     ensuring whole complete lines are written atomically with zero splicing or tearing.
+    Bytes already written to child stdin before enforcement failure is detected cannot be recalled.
     """
     while True:
         line_bytes = await queue.get()
         try:
             if line_bytes is None:
+                return
+            if should_abort is not None and should_abort():
                 return
             writer.write(line_bytes)
             await writer.drain()
@@ -128,6 +132,9 @@ async def client_to_server_pump(
 
             # Disambiguate client request ID if it collides with an issued/tombstoned probe ID
             line_bytes = monitor.translate_colliding_client_request(line_bytes)
+
+            if stop_event.is_set():
+                break
 
             # 1. Hot path: Forward complete line to serialized child stdin writer queue
             await stdin_queue.put(line_bytes)
@@ -354,7 +361,7 @@ async def run_proxy(
         wal_checkpoint_bytes=wal_checkpoint_bytes,
     )
 
-    monitor = tracer_server = child_proc = spawn_task = None
+    monitor = attribution_engine = tracer_server = child_proc = spawn_task = None
     read_transport = w_transport = w_protocol = None
     registered_signals = []
     tasks = []
@@ -365,6 +372,7 @@ async def run_proxy(
     stop_event = asyncio.Event()
     enforcement_failed = False
     enforcement_fail_reason: Optional[str] = None
+    stdin_queue: Optional[_BoundedByteQueue] = None
 
     def _trigger_fail_closed(reason: str) -> None:
         nonlocal enforcement_failed, enforcement_fail_reason
@@ -377,6 +385,46 @@ async def run_proxy(
                 file=sys.stderr,
             )
         stop_event.set()
+        if stdin_queue is not None:
+            stdin_queue.put_nowait(None)
+
+    tracer_finalized = False
+    shutdown_gap_reason: Optional[str] = None
+
+    def _finalize_tracer_drain() -> None:
+        nonlocal tracer_finalized, shutdown_gap_reason
+        if tracer_server is None or tracer_finalized:
+            return
+        tracer_finalized = True
+        if (
+            child_proc is not None
+            and child_proc.returncode is not None
+            and hasattr(tracer_server, "drain_once")
+        ):
+            try:
+                drained_all = tracer_server.drain_once()
+                if getattr(tracer_server, "last_drain_error", None) is not None:
+                    shutdown_gap_reason = "shutdown_drain_failed"
+                elif not drained_all:
+                    shutdown_gap_reason = "shutdown_drain_budget_exhausted"
+                else:
+                    shutdown_gap_reason = "shutdown_unverified_empty_socket"
+            except Exception as exc:
+                print(f"mcp-behave wrap: error closing tracer drain: {exc}", file=sys.stderr)
+                shutdown_gap_reason = "shutdown_drain_failed"
+        else:
+            shutdown_gap_reason = "shutdown_drain_skipped"
+        # Stop reading before close so a sender cannot prolong close by refilling the socket.
+        tracer_server._stopped = True
+        _close("tracer", tracer_server.close)
+        _incomplete("tracer telemetry", "possible loss of unread datagrams at shutdown (monitoring limitation; not a server fault)")
+        if attribution_engine is not None and shutdown_gap_reason is not None:
+            attribution_engine.record_telemetry_loss(
+                dropped_records=None,
+                source="tracer_shutdown",
+                reason=shutdown_gap_reason,
+                emit_key="shutdown_telemetry_incomplete",
+            )
 
     def start_task(coro):
         task = asyncio.create_task(coro)
@@ -603,7 +651,8 @@ async def run_proxy(
                 if enforce and fail_mode == "fail-closed" and enable_trace:
                     evt_payload = evt.payload or {}
                     if evt.kind == KIND_TELEMETRY_DROP or (
-                        evt.kind == "blind_spot" and evt_payload.get("status") == "uninstrumented_child"
+                        evt.kind == "blind_spot"
+                        and evt_payload.get("status") in ("uninstrumented_child", "degraded")
                     ):
                         _trigger_fail_closed(str(evt_payload.get("reason") or evt.event))
 
@@ -873,7 +922,9 @@ async def run_proxy(
                     )
                     client_writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
 
-                writer_task = start_task(child_stdin_writer(stdin_queue, child_proc.stdin))
+                writer_task = start_task(child_stdin_writer(
+                    stdin_queue, child_proc.stdin, lambda: enforcement_failed
+                ))
                 c2s_task = start_task(client_to_server_pump(
                     client_reader, stdin_queue, monitor, stop_event,
                     enforcer=enforcer, client_writer=client_writer,
@@ -924,13 +975,19 @@ async def run_proxy(
                 if child_proc is not None and child_proc.returncode is not None:
                     exit_code = child_proc.returncode
 
-        # Check for uninstrumented descendant processes or telemetry loss (Item 5, D1b, Mandatory Telemetry Fix)
+        # Check for uninstrumented descendant processes or telemetry loss (Item 5, D1b, Mandatory Telemetry Fix, R2)
         dropped_total = 0
         if tracer_server:
-            uninstrumented = tracer_server.get_uninstrumented_descendants(grace_period=0.5)
+            _finalize_tracer_drain()
+            uninstrumented = tracer_server.get_uninstrumented_descendants(grace_period=0.0)
             dropped_total = getattr(tracer_server, "total_dropped_records", 0)
-            if tracing_status == "active" and (uninstrumented or dropped_total > 0):
-                partial_reason = "descendant_uninstrumented" if uninstrumented else "telemetry_loss_possible_uninstrumented_descendant"
+            pid_degraded = getattr(tracer_server, "pid_tracking_degraded", False)
+            if tracing_status == "active" and (uninstrumented or dropped_total > 0 or pid_degraded):
+                partial_reason = (
+                    "descendant_uninstrumented"
+                    if uninstrumented
+                    else ("pid_tracking_capacity_exceeded" if pid_degraded else "telemetry_loss_possible_uninstrumented_descendant")
+                )
                 tracing_status = "partial"
                 partial_evt = BehavioralEvent(
                     event="os_tracing_status",
@@ -951,13 +1008,13 @@ async def run_proxy(
                 bus.publish_sync(partial_evt)
                 telemetry.record(partial_evt)
                 if enforce and fail_mode == "fail-closed" and enable_trace and (
-                    dropped_total > 0 or uninstrumented or tracing_status != "active" or enforcement_failed
+                    dropped_total > 0 or uninstrumented or pid_degraded or tracing_status != "active" or enforcement_failed
                 ):
                     if not enforcement_failed:
                         reason = (
                             "descendant_uninstrumented"
                             if uninstrumented
-                            else ("native_telemetry_loss" if dropped_total > 0 else (tracing_reason or "tracing_not_active"))
+                            else ("pid_tracking_capacity_exceeded" if pid_degraded else ("native_telemetry_loss" if dropped_total > 0 else (tracing_reason or "tracing_not_active")))
                         )
                         _trigger_fail_closed(reason)
             for u_pid, u_path in uninstrumented:
@@ -1031,36 +1088,7 @@ async def run_proxy(
         return exit_code
     finally:
         if tracer_server is not None:
-            shutdown_gap_reason: Optional[str] = None
-            if (
-                child_proc is not None
-                and child_proc.returncode is not None
-                and hasattr(tracer_server, "drain_once")
-            ):
-                try:
-                    drained_all = tracer_server.drain_once()
-                    if getattr(tracer_server, "last_drain_error", None) is not None:
-                        shutdown_gap_reason = "shutdown_drain_failed"
-                    elif not drained_all:
-                        shutdown_gap_reason = "shutdown_drain_budget_exhausted"
-                    else:
-                        shutdown_gap_reason = "shutdown_unverified_empty_socket"
-                except Exception as exc:
-                    print(f"mcp-behave wrap: error closing tracer drain: {exc}", file=sys.stderr)
-                    shutdown_gap_reason = "shutdown_drain_failed"
-            else:
-                shutdown_gap_reason = "shutdown_drain_skipped"
-            # Stop reading before close so a sender cannot prolong close by refilling the socket.
-            tracer_server._stopped = True
-            _close("tracer", tracer_server.close)
-            _incomplete("tracer telemetry", "possible loss of unread datagrams at shutdown (monitoring limitation; not a server fault)")
-            if attribution_engine is not None and shutdown_gap_reason is not None:
-                attribution_engine.record_telemetry_loss(
-                    dropped_records=None,
-                    source="tracer_shutdown",
-                    reason=shutdown_gap_reason,
-                    emit_key="shutdown_telemetry_incomplete",
-                )
+            _finalize_tracer_drain()
             if os.path.lexists(tracer_server.sock_path):
                 _incomplete("tracer", "socket path still exists")
         if monitor is not None:
