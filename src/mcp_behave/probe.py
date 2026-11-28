@@ -311,34 +311,44 @@ def _macos_tracer_dylib() -> str | None:
     return None
 
 
-def _target_is_hardened(exe: str) -> bool | None:
-    """Does `exe` carry the hardened-runtime flag? A hardened process refuses
-    DYLD_INSERT_LIBRARIES for ad-hoc-signed dylibs (like ours) and dyld ABORTS
-    it on load -- which surfaces to us as "connection closed", not a clean skip.
+def _target_binary_tracing_status(exe: str) -> tuple[bool | None, str | None]:
+    """Inspect whether `exe` refuses DYLD_INSERT_LIBRARIES on macOS.
 
-    Returns True/False, or None if we can't tell (no codesign, unsigned, etc.).
-    The hardened flag lives in the CodeDirectory flags, NOT in entitlements --
-    so we read `codesign -d --verbose` and look for the 'runtime' flag.
+    Checks CodeDirectory `runtime` (Hardened Runtime), `restricted` (SIP), and
+    Apple platform signing (`Authority=macOS Software Signing`).
+    Returns (is_blocked, reason_or_none).
     """
     cs = shutil.which("codesign")
     if not cs:
-        return None
+        return None, None
     path = shutil.which(exe) or exe
     import subprocess
     try:
-        # codesign writes its report to stderr.
         out = subprocess.run([cs, "-d", "--verbose=4", path],
                              capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, None
     import re
-    for line in (out.stdout + out.stderr).splitlines():
-        # codesign prints e.g. "CodeDirectory v=... flags=0x10000(runtime) ..."
-        # -- the flags token is mid-line, not at the start.
+    text = out.stdout + out.stderr
+    for line in text.splitlines():
         m = re.search(r"flags=(\S+)", line)
         if m:
-            return "runtime" in m.group(1)
-    return None
+            fval = m.group(1).lower()
+            if "runtime" in fval:
+                return True, "hardened_runtime"
+            if "restricted" in fval:
+                return True, "sip_restricted"
+    if "Authority=macOS Software Signing" in text or "Authority=Apple Code Signing Certification Authority" in text:
+        return True, "sip_restricted"
+    if "flags=" in text:
+        return False, None
+    return None, None
+
+
+def _target_is_hardened(exe: str) -> bool | None:
+    """Does `exe` refuse DYLD_INSERT_LIBRARIES (hardened runtime or SIP-restricted)?"""
+    blocked, _ = _target_binary_tracing_status(exe)
+    return blocked
 
 
 def _linux_tracer_so() -> str | None:

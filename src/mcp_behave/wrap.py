@@ -37,11 +37,12 @@ from .launcher import (
     get_tracer_environment,
     prepare_sandbox_command,
     resolve_server_executable,
+    resolve_shebang_invocation,
     spawn_child_server,
     terminate_process_group,
     wait_for_root_exit,
 )
-from .lockfile import Lockfile, ServerLock, load_lockfile
+from .lockfile import Lockfile, ServerLock, find_lockfile_with_source, load_lockfile
 from .protocol import ProtocolMonitor, StreamingFramer
 from .telemetry import (
     DEFAULT_MAX_JSONL_BACKUPS,
@@ -459,7 +460,20 @@ async def run_proxy(
 
             # Offline package identity resolution and lockfile discovery (Milestone 3)
             live_identity = resolve_package_identity(server_cmd, augment_path=augment_path, allow_network=False)
-            lockfile = load_lockfile(lockfile_path)
+            if lockfile_path is not None:
+                resolved_lock_path = Path(lockfile_path).resolve()
+                lockfile_source = "explicit"
+                lockfile = load_lockfile(lockfile_path)
+                if lockfile is None:
+                    print(
+                        f"error: explicit --lockfile '{lockfile_path}' could not be loaded or is invalid.",
+                        file=sys.stderr,
+                    )
+                    return 2
+            else:
+                found_lock_path, lockfile_source = find_lockfile_with_source()
+                resolved_lock_path = found_lock_path
+                lockfile = load_lockfile(found_lock_path) if found_lock_path else None
             server_lock: Optional[ServerLock] = None
             if isinstance(lockfile, Lockfile):
                 server_lock = lockfile.get_server(eff_server_id)
@@ -563,9 +577,15 @@ async def run_proxy(
                     monitor._emit_alert(v)
 
             resolved_binary, _ = resolve_server_executable(sandboxed_cmd[0])
+            effective_cmd, unwrap_reason = (
+                resolve_shebang_invocation(resolved_binary, list(sandboxed_cmd[1:]), dict(os.environ))
+                if enable_trace
+                else (sandboxed_cmd, None)
+            )
+            trace_target_binary = effective_cmd[0] if effective_cmd else resolved_binary
 
             if enable_trace:
-                interposer_env, disabled_reason = get_tracer_environment(resolved_binary, enable_trace=True)
+                interposer_env, disabled_reason = get_tracer_environment(trace_target_binary, enable_trace=True)
                 if not disabled_reason and interposer_env:
                     tracer_server = TracerServer(session_id=session_id, on_event_fn=on_os_event, loop=loop)
                     trace_sock_env = tracer_server.start()
@@ -575,6 +595,19 @@ async def run_proxy(
                 else:
                     tracing_status = "disabled"
                     tracing_reason = disabled_reason or "tracer_unavailable"
+                    if tracing_reason in ("sip_restricted", "hardened_runtime"):
+                        print(
+                            f"mcp-behave wrap: native OS tracing unavailable ({tracing_reason}) for '{trace_target_binary}'; "
+                            "monitoring continues with protocol-level visibility only.",
+                            file=sys.stderr,
+                        )
+                    if enforce and fail_mode == "fail-closed":
+                        print(
+                            f"error: --enforce with --fail-mode fail-closed requires active native OS tracing, "
+                            f"but tracing is disabled ({tracing_reason}) for '{trace_target_binary}'.",
+                            file=sys.stderr,
+                        )
+                        return 2
             else:
                 tracing_status = "disabled"
                 tracing_reason = "disabled_by_config"
@@ -613,7 +646,7 @@ async def run_proxy(
 
             # Spawn child server process in its own process group with tracer environment
             spawn_task = asyncio.create_task(spawn_child_server(
-                sandboxed_cmd, env=tracer_child_env, augment_path=augment_path
+                sandboxed_cmd, env=tracer_child_env, augment_path=augment_path, unwrap_shebang=enable_trace
             ))
             child_proc, resolved_cmd0, resolved_sha256 = await asyncio.shield(spawn_task)
 
@@ -694,10 +727,14 @@ async def run_proxy(
                     "server_id": eff_server_id,
                     "session_id": session_id,
                     "resolved_command": resolved_cmd0,
+                    "effective_command": effective_cmd,
+                    "unwrap_reason": unwrap_reason,
                     "resolved_command_sha256": resolved_sha256,
                     "augmented_path": augment_path,
                     "package_identity": live_identity,
                     "locked_server": server_lock.server_id if server_lock else None,
+                    "lockfile_path": str(resolved_lock_path) if resolved_lock_path else None,
+                    "lockfile_discovery_source": lockfile_source,
                 },
             )
             await bus.publish(start_event)
@@ -842,9 +879,27 @@ async def run_proxy(
                 if child_proc is not None and child_proc.returncode is not None:
                     exit_code = child_proc.returncode
 
-        # Check for uninstrumented descendant processes (Item 5)
+        # Check for uninstrumented descendant processes (Item 5 & D1b)
         if tracer_server:
             uninstrumented = tracer_server.get_uninstrumented_descendants(grace_period=0.5)
+            if uninstrumented and tracing_status == "active":
+                partial_evt = BehavioralEvent(
+                    event="os_tracing_status",
+                    session_id=session_id,
+                    server_id=eff_server_id,
+                    kind=KIND_OS_TRACING,
+                    timestamp=time.time(),
+                    source="monitor",
+                    evidence_tier="observed",
+                    payload={
+                        "status": "partial",
+                        "reason": "descendant_uninstrumented",
+                        "backend": "interposition",
+                        "uninstrumented_pids": [u_pid for u_pid, _ in uninstrumented],
+                    },
+                )
+                bus.publish_sync(partial_evt)
+                telemetry.record(partial_evt)
             for u_pid, u_path in uninstrumented:
                 b_evt = BehavioralEvent(
                     event="blind_spot",
@@ -932,7 +987,7 @@ async def run_proxy(
             # Stop reading before close so a sender cannot prolong close by refilling the socket.
             tracer_server._stopped = True
             _close("tracer", tracer_server.close)
-            _incomplete("tracer telemetry", "possible loss of unread datagrams at shutdown")
+            _incomplete("tracer telemetry", "socket drain unverified at shutdown (monitoring limitation; some trailing native events may be unread)")
             if attribution_engine is not None and shutdown_gap_reason is not None:
                 attribution_engine.record_telemetry_loss(
                     dropped_records=None,

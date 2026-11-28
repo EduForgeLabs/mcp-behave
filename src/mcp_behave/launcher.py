@@ -29,12 +29,20 @@ def get_tracer_environment(
         return {}, "disabled_by_config"
 
     import platform
-    from .probe import _linux_tracer_so, _macos_tracer_dylib, _target_is_hardened
+    from .probe import _linux_tracer_so, _macos_tracer_dylib, _target_binary_tracing_status
 
-    # Check hardened runtime (SIP/hardened binaries refuse injection)
-    is_hardened = _target_is_hardened(resolved_binary)
-    if is_hardened:
-        return {}, "hardened_runtime"
+    # Check hardened runtime / SIP-restricted binaries (and shebang interpreter if applicable)
+    is_blocked, block_reason = _target_binary_tracing_status(resolved_binary)
+    if is_blocked:
+        return {}, block_reason or "hardened_runtime"
+
+    # If the target is a shebang script that was not unwrapped, check its interpreter
+    if platform.system() == "Darwin":
+        interp = _inspect_shebang_interpreter(resolved_binary, os.environ)
+        if interp is not None:
+            iblocked, ireason = _target_binary_tracing_status(interp)
+            if iblocked:
+                return {}, ireason or "sip_restricted"
 
     sys_name = platform.system()
     if sys_name == "Darwin":
@@ -204,10 +212,68 @@ def resolve_server_executable(
     return resolved_path, sha256_hex
 
 
+def _inspect_shebang_interpreter(script_path: str, env: Dict[str, str]) -> Optional[str]:
+    """Return the resolved interpreter binary if `script_path` is a simple shebang script."""
+    try:
+        with open(script_path, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return None
+    if not head.startswith(b"#!"):
+        return None
+    first_line = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+    if not first_line or any(ch in first_line for ch in ("$", "`", ";", "|", "&", ">", "<", "\"", "'")):
+        return None
+    parts = first_line.split()
+    if not parts:
+        return None
+    if parts[0] == "/usr/bin/env":
+        if len(parts) != 2 or parts[1].startswith("-"):
+            return None
+        resolved, _ = resolve_server_executable(parts[1], env)
+        return resolved
+    return parts[0]
+
+
+def resolve_shebang_invocation(
+    resolved_binary: str,
+    argv_rest: List[str],
+    child_env: Dict[str, str],
+) -> Tuple[List[str], Optional[str]]:
+    """Safely unwrap `#!/usr/bin/env <prog>` on macOS when `<prog>` is non-SIP/non-hardened.
+
+    Preserves the original command arguments and execution semantics without invoking
+    any shell or modifying installed packages. Returns (effective_cmd, unwrap_reason_or_none).
+    """
+    import platform
+    if platform.system() != "Darwin":
+        return [resolved_binary] + list(argv_rest), None
+    try:
+        with open(resolved_binary, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return [resolved_binary] + list(argv_rest), None
+    if not head.startswith(b"#!"):
+        return [resolved_binary] + list(argv_rest), None
+    first_line = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+    if not first_line or any(ch in first_line for ch in ("$", "`", ";", "|", "&", ">", "<", "\"", "'")):
+        return [resolved_binary] + list(argv_rest), None
+    parts = first_line.split()
+    if len(parts) == 2 and parts[0] == "/usr/bin/env" and not parts[1].startswith("-"):
+        interp_bin, _ = resolve_server_executable(parts[1], child_env)
+        if os.path.isabs(interp_bin) and os.path.isfile(interp_bin):
+            from .probe import _target_binary_tracing_status
+            blocked, _ = _target_binary_tracing_status(interp_bin)
+            if not blocked:
+                return [interp_bin, resolved_binary] + list(argv_rest), f"unwrapped_env:{parts[1]}"
+    return [resolved_binary] + list(argv_rest), None
+
+
 async def spawn_child_server(
     server_cmd: List[str],
     env: Optional[Dict[str, str]] = None,
     augment_path: bool = False,
+    unwrap_shebang: bool = False,
 ) -> Tuple[asyncio.subprocess.Process, str, Optional[str]]:
     """Spawn target MCP server subprocess with start_new_session=True.
 
@@ -231,7 +297,10 @@ async def spawn_child_server(
 
     # Resolve executable path (using fallback dirs strictly for resolution)
     resolved_binary, resolved_sha256 = resolve_server_executable(server_cmd[0], child_env)
-    eff_cmd = [resolved_binary] + list(server_cmd[1:])
+    if unwrap_shebang:
+        eff_cmd, _ = resolve_shebang_invocation(resolved_binary, list(server_cmd[1:]), child_env)
+    else:
+        eff_cmd = [resolved_binary] + list(server_cmd[1:])
 
     # Child PATH augmentation is opt-in only
     if augment_path:
@@ -290,6 +359,32 @@ async def terminate_process_group(
     loop = asyncio.get_running_loop()
     eperm_reported = False
 
+    def _inspect_live_group_members() -> Optional[List[int]]:
+        """Inspect live processes in `pgid` owned by current UID using portable `ps -ax`."""
+        import subprocess
+        try:
+            ps_out = subprocess.run(
+                ["ps", "-o", "pid=,ppid=,pgid=,uid=", "-ax"],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            if ps_out.returncode != 0:
+                return None
+            my_uid = os.getuid() if hasattr(os, "getuid") else None
+            live: List[int] = []
+            for line in ps_out.stdout.splitlines():
+                cols = line.split()
+                if len(cols) < 4:
+                    continue
+                try:
+                    p_pid, _p_ppid, p_pgid, p_uid = int(cols[0]), int(cols[1]), int(cols[2]), int(cols[3])
+                except ValueError:
+                    continue
+                if p_pgid == pgid and p_pid != proc.pid and (my_uid is None or p_uid == my_uid):
+                    live.append(p_pid)
+            return live
+        except Exception:
+            return None
+
     def signal_group(sig: int) -> str:
         nonlocal eperm_reported
         try:
@@ -298,6 +393,19 @@ async def terminate_process_group(
         except ProcessLookupError:
             return "gone"
         except PermissionError as exc:
+            # On macOS, a departing/exited session leader returns EPERM on killpg(pgid, 0).
+            # Only treat as cleanly gone if root already exited AND ps confirms zero live members.
+            if proc.returncode is not None:
+                members = _inspect_live_group_members()
+                if members == []:
+                    return "gone"
+                if members:
+                    for m_pid in members:
+                        try:
+                            os.kill(m_pid, signal.SIGTERM if sig == 0 else sig)
+                        except OSError:
+                            pass
+                    return "signaled"
             if not eperm_reported:
                 print(f"mcp-behave wrap: cannot signal owned group {pgid}: {exc}", file=sys.stderr)
                 eperm_reported = True
