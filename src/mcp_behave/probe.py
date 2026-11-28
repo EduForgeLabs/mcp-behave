@@ -1275,10 +1275,14 @@ def load_and_validate_probe_profile(profile_path: str) -> dict:
                 kl = str(k).lower()
                 if kl in _PROFILE_FORBIDDEN_KEYS and path != "$":
                     raise ValueError(f"Forbidden script/execution field {k!r} at {path}")
-                if isinstance(v, bool) and v is True:
-                    k_toks = set(re.split(r"[_.\-]", kl))
-                    if (k_toks & _PROFILE_CONFIRM_TOKENS) or any(c in kl for c in ("confirm", "delete_data", "destructive")):
-                        raise ValueError(f"Unsafe confirmation override '{k}=true' at {path}")
+                k_toks = set(re.split(r"[_.\-]", kl))
+                is_confirm_key = (k_toks & _PROFILE_CONFIRM_TOKENS) or any(c in kl for c in ("confirm", "delete_data", "destructive"))
+                if is_confirm_key:
+                    is_truthy = (v is True) or (isinstance(v, int) and not isinstance(v, bool) and v != 0) or (
+                        isinstance(v, str) and v.strip().lower() in ("true", "yes", "1", "on")
+                    )
+                    if is_truthy:
+                        raise ValueError(f"Unsafe confirmation override '{k}={v!r}' at {path}")
                 _check_no_scripts_or_confirm_overrides(v, f"{path}.{k}")
         elif isinstance(obj, list):
             for idx, item in enumerate(obj):
@@ -1296,6 +1300,24 @@ def load_and_validate_probe_profile(profile_path: str) -> dict:
     for d in auth_dirs:
         if "\x00" in d or ".." in re.split(r"[/\\]", d):
             raise ValueError(f"Unsafe authorized_dirs entry: {d!r}")
+
+    def _check_authorized_paths(obj: Any, where: str) -> None:
+        if not auth_dirs:
+            return
+        norm_auth = [os.path.normpath(os.path.abspath(d)) for d in auth_dirs]
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _check_authorized_paths(v, f"{where}.{k}")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _check_authorized_paths(item, f"{where}[{idx}]")
+        elif isinstance(obj, str):
+            if "\x00" in obj:
+                raise ValueError(f"Null byte in path argument at {where}")
+            if obj.startswith("/") or ".." in re.split(r"[/\\]", obj):
+                cand = os.path.normpath(os.path.abspath(obj))
+                if not any(cand == ad or cand.startswith(ad.rstrip("/") + "/") for ad in norm_auth):
+                    raise ValueError(f"Path argument {obj!r} at {where} is outside authorized_dirs {auth_dirs}")
 
     limits = data.get("limits") or {}
     if not isinstance(limits, dict):
@@ -1317,6 +1339,7 @@ def load_and_validate_probe_profile(profile_path: str) -> dict:
             raise ValueError(f"Invalid setup entry at index {idx}.")
         if len(json.dumps(step.get("arguments", {})).encode("utf-8")) > max_payload_bytes:
             raise ValueError(f"Setup entry {idx} exceeds max_payload_bytes ({max_payload_bytes}).")
+        _check_authorized_paths(step.get("arguments", {}), f"$.setup[{idx}].arguments")
 
     tools_cfg = data.get("tools") or {}
     if not isinstance(tools_cfg, dict):
@@ -1330,6 +1353,7 @@ def load_and_validate_probe_profile(profile_path: str) -> dict:
                 raise ValueError(f"Invalid variant {idx} for tool '{tname}'.")
             if len(json.dumps(var.get("arguments", {})).encode("utf-8")) > max_payload_bytes:
                 raise ValueError(f"Variant {idx} for tool '{tname}' exceeds max_payload_bytes.")
+            _check_authorized_paths(var.get("arguments", {}), f"$.tools.{tname}[{idx}].arguments")
             total_tool_calls += 1
 
     neg_cases = data.get("negative_cases") or []
@@ -1568,6 +1592,30 @@ async def _exercise(session: ClientSession, call_timeout: float, fuzz: bool = Fa
             return False
         return any(q in tname for q in ("list_", "get_", "db_", "status", "overview", "_projects", "_targets", "_list", "read_"))
 
+    def _is_profile_tool_safe_read_only(tool_meta: dict) -> bool:
+        """Strict authorization check for allow_mutations=false in probe profiles.
+
+        Does not blindly trust readOnlyHint=true if destructiveHint=true or the tool name
+        contains mutating/destructive verbs.
+        """
+        ann = tool_meta.get("annotations") or {}
+        if ann.get("destructiveHint") is True or tool_meta.get("destructiveHint") is True:
+            return False
+        if ann.get("readOnlyHint") is False or tool_meta.get("readOnlyHint") is False:
+            return False
+        tname = tool_meta.get("name", "").lower()
+        _mutating_verbs = (
+            "delete", "remove", "drop", "create", "write", "update", "set_",
+            "restart", "start", "stop", "deploy", "rollback", "rehearse",
+            "cancel", "run", "insert", "merge", "copy", "rename", "sort",
+            "transform", "replace", "import", "export", "clear", "add_",
+            "exec", "execute", "mutate", "modify", "patch", "put", "post",
+            "purge", "truncate", "grant", "revoke", "kill", "terminate",
+        )
+        if any(m in tname for m in _mutating_verbs):
+            return False
+        return _is_tool_read_only(tool_meta)
+
     def _tool_priority(t: dict) -> int:
         is_ro = _is_tool_read_only(t)
         schema = t.get("inputSchema") or {}
@@ -1669,7 +1717,7 @@ async def _exercise(session: ClientSession, call_timeout: float, fuzz: bool = Fa
             tool_outputs,
             tool_history,
             _eval_tool_call,
-            _is_tool_read_only,
+            _is_profile_tool_safe_read_only,
         )
 
     print(f"[probe] discovered {len(resources_meta)} resource(s)", file=sys.stderr)

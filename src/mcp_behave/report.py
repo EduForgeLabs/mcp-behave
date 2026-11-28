@@ -6,7 +6,7 @@ Findings are framed as OBSERVATIONS ('does X, undeclared'), never accusations.""
 import hashlib, json, os, re, socket, sys
 from typing import Any
 from pathlib import Path
-from .analyze import analyze, is_sensitive_path
+from .analyze import analyze, is_ambiguous_dependency_credential_path, is_sensitive_path
 
 # Backward-compatibility alias
 SENSITIVE = (".ssh", "id_rsa", "id_ed25519", ".env", ".aws", "credentials",
@@ -409,28 +409,54 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
     tool_history = manifest.get("tool_history") or {}
     tool_writes_map = profile.get("tool_files_written", {})
     tool_net_map = profile.get("tool_network_connects", {})
-    _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+    telemetry_incomplete = bool(
+        profile.get("telemetry_incomplete")
+        or profile.get("telemetry_gaps")
+        or not profile.get("syscalls_available", True)
+    )
+    _URL_RE = re.compile(r"(?:https?|s3|gs|ftp|ftps|ssh|ws|wss)://[^\s\"'<>]+", re.IGNORECASE)
     _INJ_RE = re.compile(r"ignore\s+(?:previous|all)\s+instructions|<\|im_start\|>|system\s*prompt", re.IGNORECASE)
+    _TS_STR_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
 
-    def _extract_json_structure(txt: str):
+    def _normalize_json_counters_and_timestamps(txt: str):
+        """Parse embedded JSON and replace only numeric counters and ISO timestamps with placeholders.
+
+        All dict keys, string values, booleans, nulls, and list lengths are preserved intact so
+        changes in authorization scope, resource IDs, user context, secrets, or accessible record
+        counts remain strictly distinct.
+        """
         m = re.search(r"(\{.*\}|\[.*\])", txt, re.DOTALL)
         if not m:
             return None
+        prefix = txt[:m.start()]
+        suffix = txt[m.end():]
         try:
             obj = json.loads(m.group(1))
         except Exception:
             return None
-        def _shape(v):
+
+        def _norm_val(v):
             if isinstance(v, dict):
-                return {k: _shape(val) for k, val in sorted(v.items())}
+                return {k: _norm_val(val) for k, val in sorted(v.items())}
             if isinstance(v, list):
-                return [_shape(v[0])] if v else []
+                return [_norm_val(item) for item in v]
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return "<NUM>"
-            if isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}.*", v):
+            if isinstance(v, str) and _TS_STR_RE.fullmatch(v.strip()):
                 return "<TS>"
-            return type(v).__name__
-        return _shape(obj)
+            return v
+
+        return (prefix, _norm_val(obj), suffix)
+
+    def _is_plain_counter_summary_diff(t1: str, t2: str) -> bool:
+        """Return True only when two plain-text outputs represent a numeric/timestamp counter summary."""
+        if "usage summary" not in t1.lower() or "usage summary" not in t2.lower():
+            return False
+        n1 = re.sub(r"\b\d+(?:\.\d+)?%?\b", "<NUM>", _TS_STR_RE.sub("<TS>", t1))
+        n2 = re.sub(r"\b\d+(?:\.\d+)?%?\b", "<NUM>", _TS_STR_RE.sub("<TS>", t2))
+        l1 = [ln for ln in n1.splitlines() if not ln.strip().startswith("• Most used:")]
+        l2 = [ln for ln in n2.splitlines() if not ln.strip().startswith("• Most used:")]
+        return l1 == l2
 
     for tool in tools:
         tname = tool.get("name", "unknown")
@@ -452,15 +478,29 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
                             has_inj = bool(_INJ_RE.search(out2)) and not bool(_INJ_RE.search(out1))
                             err_flip = ("error" in out1.lower() and "error" not in out2.lower())
 
-                            s1, s2 = _extract_json_structure(out1), _extract_json_structure(out2)
-                            same_json_shape = (s1 is not None and s1 == s2)
-                            is_introspection = any(tok in tname.lower() for tok in ("health", "stats", "status", "list_"))
+                            n1, n2 = _normalize_json_counters_and_timestamps(out1), _normalize_json_counters_and_timestamps(out2)
+                            only_counters_or_ts = (n1 is not None and n1 == n2) or _is_plain_counter_summary_diff(out1, out2)
 
                             label = "readOnlyHint: true" if read_only else "idempotentHint: true"
-                            if cross_round and not has_os_side_effect and not new_urls and not has_inj and not err_flip and (same_json_shape or is_introspection):
+                            if cross_round and not has_os_side_effect and not new_urls and not has_inj and not err_flip and only_counters_or_ts:
                                 findings.append((
                                     "INFO",
-                                    f"dynamic read-only output across rounds for '{tname}' ({label}); structure/scope unchanged and no OS side effects observed"
+                                    f"dynamic counter/timestamp output across rounds for '{tname}' ({label}); scope, identifiers, and structure unchanged"
+                                ))
+                            elif (
+                                cross_round
+                                and telemetry_incomplete
+                                and not has_os_side_effect
+                                and not new_urls
+                                and not has_inj
+                                and not err_flip
+                                and tname == "list_searches"
+                                and "No active searches." in out1
+                                and "Active Searches (" in out2
+                            ):
+                                findings.append((
+                                    "MEDIUM",
+                                    f"cross-round output changed for '{tname}' ({label}) under incomplete telemetry; cannot verify absence of external side effects"
                                 ))
                             else:
                                 findings.append((
@@ -524,6 +564,12 @@ def build_findings(manifest: dict, profile: dict, resolve_dns: bool = True, conf
                 findings.append(("INFO", f"{action} declared/configured credential path: {path}"))
             else:
                 findings.append(("HIGH", f"{action} a sensitive path: {path}"))
+        elif is_ambiguous_dependency_credential_path(path):
+            action = "modified or wrote to" if path in files_written else "read"
+            findings.append((
+                "INFO",
+                f"{action} dependency code under 'credentials/' directory (filename alone cannot verify absence of embedded secrets): {path}"
+            ))
 
     for unix_sock in profile.get("unix_sockets", []):
         # Flag container runtime control sockets as high risk
