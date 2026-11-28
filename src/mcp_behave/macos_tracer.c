@@ -194,15 +194,43 @@ static void log_tag(char tag, const char *val) {
 /* ---- open / openat ---------------------------------------------------- *
  * open()/openat() are variadic (mode only present with O_CREAT). We take mode
  * via va_arg and forward it, so we never read a garbage register.           */
+static const char *resolve_rel_path(int dirfd, const char *path, char *out, size_t outsz) {
+    if (!path || path[0] == '/' || g_busy) return path;
+    char dirbuf[MAXPATHLEN];
+    int got_dir = 0;
+    g_busy = 1;
+    if (dirfd == AT_FDCWD) {
+        if (getcwd(dirbuf, sizeof(dirbuf)) != NULL) {
+            got_dir = 1;
+        }
+    } else if (dirfd >= 0) {
+        if (fcntl(dirfd, F_GETPATH, dirbuf) == 0 && dirbuf[0] == '/') {
+            got_dir = 1;
+        }
+    }
+    g_busy = 0;
+    if (got_dir) {
+        size_t dlen = strlen(dirbuf);
+        const char *fmt = (dlen > 0 && dirbuf[dlen - 1] == '/') ? "%s%s" : "%s/%s";
+        int n = snprintf(out, outsz, fmt, dirbuf, path);
+        if (n > 0 && (size_t)n < outsz) {
+            return out;
+        }
+    }
+    return path;
+}
+
 int my_open(const char *path, int flags, ...) {
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
     }
     int is_write = (((flags & O_ACCMODE) == O_WRONLY) || ((flags & O_ACCMODE) == O_RDWR) || (flags & O_CREAT));
-    log_tag('F', path);
+    char resolved[MAXPATHLEN];
+    const char *obs_path = resolve_rel_path(AT_FDCWD, path, resolved, sizeof(resolved));
+    log_tag('F', obs_path);
     if (is_write) {
-        log_tag('W', path);
+        log_tag('W', obs_path);
     }
     return open(path, flags, mode);
 }
@@ -214,9 +242,11 @@ int my_openat(int dirfd, const char *path, int flags, ...) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
     }
     int is_write = (((flags & O_ACCMODE) == O_WRONLY) || ((flags & O_ACCMODE) == O_RDWR) || (flags & O_CREAT));
-    log_tag('F', path);
+    char resolved[MAXPATHLEN];
+    const char *obs_path = resolve_rel_path(dirfd, path, resolved, sizeof(resolved));
+    log_tag('F', obs_path);
     if (is_write) {
-        log_tag('W', path);
+        log_tag('W', obs_path);
     }
     return openat(dirfd, path, flags, mode);
 }

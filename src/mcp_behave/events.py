@@ -212,20 +212,24 @@ def parse_native_line(line: str, current_tool: str | None = None) -> tuple[Behav
 
     elif tag == "F":
         norm = os.path.normpath(_clean_path(val))
+        extra = {"unresolved_relative_path": True} if not os.path.isabs(norm) else {}
         return BehavioralEvent(
             event=EVENT_FILE_OPEN,
             target=norm,
             source="interposition",
             current_tool=current_tool,
+            extra=extra,
         ), current_tool
 
     elif tag == "W":
         norm = os.path.normpath(_clean_path(val))
+        extra = {"unresolved_relative_path": True} if not os.path.isabs(norm) else {}
         return BehavioralEvent(
             event=EVENT_FILE_WRITE,
             target=norm,
             source="interposition",
             current_tool=current_tool,
+            extra=extra,
         ), current_tool
 
     elif tag == "U":

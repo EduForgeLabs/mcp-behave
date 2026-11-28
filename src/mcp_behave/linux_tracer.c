@@ -327,6 +327,36 @@ int open64(const char *path, int flags, ...) {
     return fd;
 }
 
+static const char *resolve_rel_path(int dirfd, const char *path, char *out, size_t outsz) {
+    if (!path || path[0] == '/' || g_busy) return path;
+    char dirbuf[PATH_MAX];
+    int got_dir = 0;
+    g_busy = 1;
+    if (dirfd == AT_FDCWD) {
+        if (getcwd(dirbuf, sizeof(dirbuf)) != NULL) {
+            got_dir = 1;
+        }
+    } else if (dirfd >= 0) {
+        char fd_link[64];
+        snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", dirfd);
+        ssize_t rlen = readlink(fd_link, dirbuf, sizeof(dirbuf) - 1);
+        if (rlen > 0) {
+            dirbuf[rlen] = '\0';
+            if (dirbuf[0] == '/') got_dir = 1;
+        }
+    }
+    g_busy = 0;
+    if (got_dir) {
+        size_t dlen = strlen(dirbuf);
+        const char *fmt = (dlen > 0 && dirbuf[dlen - 1] == '/') ? "%s%s" : "%s/%s";
+        int n = snprintf(out, outsz, fmt, dirbuf, path);
+        if (n > 0 && (size_t)n < outsz) {
+            return out;
+        }
+    }
+    return path;
+}
+
 int openat(int dirfd, const char *path, int flags, ...) {
     mode_t mode = 0;
     va_list ap;
@@ -335,11 +365,13 @@ int openat(int dirfd, const char *path, int flags, ...) {
     va_end(ap);
 
     int is_write = is_write_flags(flags);
-    log_tag('F', path);
+    char resolved[PATH_MAX];
+    const char *obs_path = resolve_rel_path(dirfd, path, resolved, sizeof(resolved));
+    log_tag('F', obs_path);
     if (is_write) {
-        log_tag('W', path);
+        log_tag('W', obs_path);
     }
-    check_symlink_and_log(path, is_write);
+    check_symlink_and_log(obs_path, is_write);
 
     if (!real_openat) {
         real_openat = (fn_openat_t)dlsym(RTLD_NEXT, "openat");
