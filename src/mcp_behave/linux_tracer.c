@@ -329,7 +329,7 @@ int open64(const char *path, int flags, ...) {
 
 static const char *resolve_rel_path(int dirfd, const char *path, char *out, size_t outsz) {
     if (!path || path[0] == '/' || g_busy) return path;
-    char dirbuf[PATH_MAX];
+    char dirbuf[4096];
     int got_dir = 0;
     g_busy = 1;
     if (dirfd == AT_FDCWD) {
@@ -365,7 +365,7 @@ int openat(int dirfd, const char *path, int flags, ...) {
     va_end(ap);
 
     int is_write = is_write_flags(flags);
-    char resolved[PATH_MAX];
+    char resolved[4096];
     const char *obs_path = resolve_rel_path(dirfd, path, resolved, sizeof(resolved));
     log_tag('F', obs_path);
     if (is_write) {
