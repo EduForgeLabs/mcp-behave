@@ -42,8 +42,8 @@ def _prepare_mcp_behave_cmd(tmp_path: Path) -> tuple[list[str], dict[str, str]]:
     wheel = env.get("MCP_BEHAVE_PACKAGED_WHEEL")
     if wheel and os.path.isfile(wheel):
         venv = tmp_path / "pkg_venv"
-        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
-        subprocess.run([str(venv / "bin/pip"), "install", "-q", "--no-deps", wheel], check=True)
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv)], check=True)
+        subprocess.run([str(venv / "bin/pip"), "install", "-q", "--no-deps", "--force-reinstall", wheel], check=True)
         sha = hashlib.sha256(Path(wheel).read_bytes()).hexdigest()
         ver = subprocess.check_output([str(venv / "bin/mcp-behave"), "--version"], text=True).strip()
         assert "0.5.8" in ver

@@ -739,41 +739,49 @@ async def run_proxy(
             if stdin_reader_override:
                 client_reader = stdin_reader_override
             else:
+                import io
                 import stat
                 client_reader = asyncio.StreamReader()
+                st = None
+                stdin_fd = None
                 try:
                     stdin_fd = sys.stdin.buffer.fileno()
                     st = os.fstat(stdin_fd)
-                except (OSError, ValueError, AttributeError) as exc:
+                except (io.UnsupportedOperation, AttributeError):
+                    st = None
+                except (OSError, ValueError) as exc:
                     _incomplete("client stdin", exc)
                     client_reader.feed_eof()
-                else:
-                    if stat.S_ISREG(st.st_mode):
-                        async def _pump_regular_stdin() -> None:
-                            try:
-                                while not stop_event.is_set():
-                                    chunk = await asyncio.to_thread(os.read, stdin_fd, 65536)
-                                    if not chunk:
-                                        break
-                                    client_reader.feed_data(chunk)
-                            except OSError as exc:
-                                _incomplete("client stdin", exc)
-                            finally:
-                                client_reader.feed_eof()
-                        start_task(_pump_regular_stdin())
-                    elif stat.S_ISCHR(st.st_mode) and not os.isatty(stdin_fd):
-                        # Non-tty character devices (notably /dev/null on macOS kqueue)
-                        # cannot be registered with loop.connect_read_pipe; treat as immediate EOF.
-                        client_reader.feed_eof()
-                    else:
-                        reader_proto = asyncio.StreamReaderProtocol(client_reader)
+                    st = "eof"
+
+                if st == "eof":
+                    pass
+                elif st is not None and stat.S_ISREG(st.st_mode):
+                    async def _pump_regular_stdin() -> None:
                         try:
-                            read_transport, _ = await loop.connect_read_pipe(
-                                lambda: reader_proto, sys.stdin.buffer
-                            )
-                        except (OSError, ValueError) as exc:
+                            while not stop_event.is_set():
+                                chunk = await asyncio.to_thread(os.read, stdin_fd, 65536)
+                                if not chunk:
+                                    break
+                                client_reader.feed_data(chunk)
+                        except OSError as exc:
                             _incomplete("client stdin", exc)
+                        finally:
                             client_reader.feed_eof()
+                    start_task(_pump_regular_stdin())
+                elif st is not None and stat.S_ISCHR(st.st_mode) and not os.isatty(stdin_fd):
+                    # Non-tty character devices (notably /dev/null on macOS kqueue)
+                    # cannot be registered with loop.connect_read_pipe; treat as immediate EOF.
+                    client_reader.feed_eof()
+                else:
+                    reader_proto = asyncio.StreamReaderProtocol(client_reader)
+                    try:
+                        read_transport, _ = await loop.connect_read_pipe(
+                            lambda: reader_proto, sys.stdin.buffer
+                        )
+                    except (OSError, ValueError) as exc:
+                        _incomplete("client stdin", exc)
+                        client_reader.feed_eof()
 
             if stdout_writer_override:
                 client_writer = stdout_writer_override
