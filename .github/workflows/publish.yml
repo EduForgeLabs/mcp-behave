@@ -35,6 +35,14 @@ on:
         description: "Reference/URL to the six-server acceptance report for these exact artifact hashes"
         required: true
         type: string
+      acceptance_verdict:
+        description: "Final acceptance verdict (must be exactly GO)"
+        required: true
+        type: string
+      owner_approval:
+        description: "Explicit owner + independent review approval token (must be APPROVED)"
+        required: true
+        type: string
 
 permissions: {}
 
@@ -58,6 +66,8 @@ jobs:
           EXPECTED_SDIST_SHA256: ${{ inputs.expected_sdist_sha256 }}
           EXPECTED_NPM_SHA256: ${{ inputs.expected_npm_sha256 }}
           ACCEPTANCE_REPORT: ${{ inputs.six_server_acceptance_report }}
+          ACCEPTANCE_VERDICT: ${{ inputs.acceptance_verdict }}
+          OWNER_APPROVAL: ${{ inputs.owner_approval }}
         run: |
           [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "Invalid candidate_run_id" >&2; exit 1; }
           [[ "$CANDIDATE_ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "Invalid candidate_artifact_id" >&2; exit 1; }
@@ -67,6 +77,8 @@ jobs:
             [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256 hash: $h" >&2; exit 1; }
           done
           [[ -n "${ACCEPTANCE_REPORT// }" ]] || { echo "Missing six_server_acceptance_report" >&2; exit 1; }
+          [[ "$ACCEPTANCE_VERDICT" == "GO" ]] || { echo "Rejected: acceptance_verdict must be GO, got '$ACCEPTANCE_VERDICT'" >&2; exit 1; }
+          [[ "$OWNER_APPROVAL" == "APPROVED" ]] || { echo "Rejected: owner_approval must be APPROVED, got '$OWNER_APPROVAL'" >&2; exit 1; }
 
       - name: Verify candidate workflow run and artifact identity
         id: verify-run
