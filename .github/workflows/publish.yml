@@ -105,8 +105,7 @@ jobs:
               raise SystemExit(f"Run is not from release-candidate.yml: {run.get('path')}")
           if run.get("status") != "completed" or run.get("conclusion") != "success":
               raise SystemExit(f"Candidate run not successful: status={run.get('status')} conclusion={run.get('conclusion')}")
-          if run.get("head_sha") != commit:
-              raise SystemExit(f"Run commit {run.get('head_sha')} != expected {commit}")
+          # Note: workflow_dispatch runs on main have head_sha == main tip; exact candidate commit is verified via provenance.json below.
 
           matches = [a for a in arts if a.get("id") == art_id and not a.get("expired")]
           if len(matches) != 1:
