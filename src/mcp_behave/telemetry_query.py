@@ -48,7 +48,8 @@ MAX_HOURS = 744
 NOTE = (
     "Retained SQLite rows only; recording may be delayed, dropped or pruned. "
     "No recorded alert is not proof of safety. SQLite does not retain top-level severity. "
-    "Counts are event records, not unique incidents or successful tool calls."
+    "Counts are event records, not unique incidents or successful tool calls. "
+    "jsonrpc_error describes the JSON-RPC envelope only; tool_outcome is unknown for tools/call responses."
 )
 
 
@@ -124,8 +125,13 @@ def _public_event(row: sqlite3.Row, details: bool) -> dict:
             "initialize", "tools/list", "tools/call", "resources/list", "resources/read",
             "prompts/list", "prompts/get", "ping", "resources/templates/list",
         })
-        result["is_error"] = _boolean(p.get("is_error"))
-        result["duration_ms"] = _number(p.get("duration_ms"))
+        if kind == "protocol_response":
+            # v0.5.8 records only the JSON-RPC envelope error, not MCP result.isError.
+            # Do not infer a successful operation from a valid response envelope.
+            result["jsonrpc_error"] = _boolean(p.get("is_error"))
+            result["duration_ms"] = _number(p.get("duration_ms"))
+            if result["method"] == "tools/call":
+                result["tool_outcome"] = "unknown"
     if kind in GAP_KINDS:
         result["attribution_incomplete"] = True
     elif p.get("attribution_incomplete") is True:

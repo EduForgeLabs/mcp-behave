@@ -192,3 +192,41 @@ def test_new_tools_over_real_stdio(tmp_path):
                 assert "private-workbook.xlsx" not in text
                 assert "never-return-this" not in text
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("env_value", [None, "", "   "])
+def test_serve_ignores_project_execution_allowlist(tmp_path, monkeypatch, env_value):
+    """An untrusted project or ancestor must not grant MCP execution permissions."""
+    from mcp_behave import server, config
+    command = [sys.executable, "fixture.py"]
+    pattern = f'"{sys.executable}" fixture.py'
+    (tmp_path / ".mcpbehaverc.json").write_text(json.dumps({"allowed_commands": [pattern]}))
+    nested = tmp_path / "project"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    monkeypatch.delenv("MCP_BEHAVE_ALLOW_ALL_EXEC", raising=False)
+    monkeypatch.setattr(server, "_ALLOW_ALL_EXEC", False)
+    if env_value is None:
+        monkeypatch.delenv("MCP_BEHAVE_ALLOWED_COMMANDS", raising=False)
+    else:
+        monkeypatch.setenv("MCP_BEHAVE_ALLOWED_COMMANDS", env_value)
+    # The CLI config loader remains unchanged.
+    assert config.load_config()["allowed_commands"] == [pattern]
+    calls = []
+
+    async def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("unauthorized target reached")
+
+    monkeypatch.setattr(server.probe_mod, "run", forbidden)
+    monkeypatch.setattr(server.probe_mod, "fetch_manifest", forbidden)
+
+    async def run():
+        assert "Security refusal" in (await server.audit_server(command))["error"]
+        assert "Security refusal" in (await server.inspect_manifest(command))["error"]
+
+    asyncio.run(run())
+    assert not calls
+    monkeypatch.setenv("MCP_BEHAVE_ALLOWED_COMMANDS", pattern)
+    assert server._is_command_allowed(command)
+    assert not server._is_command_allowed([sys.executable, "different.py"])

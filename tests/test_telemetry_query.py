@@ -124,3 +124,57 @@ def test_invalid_db_is_unavailable(tmp_path):
     (tmp_path / "telemetry.db").write_text("not sqlite")
     with pytest.raises(QueryUnavailable):
         TelemetryQuery(tmp_path).get_security_overview()
+
+
+@pytest.mark.parametrize("log_content", [False, True])
+def test_actual_protocol_monitor_distinguishes_envelope_from_tool_outcome(tmp_path, log_content):
+    """Use the real recorder, including both valid envelopes and JSON-RPC errors."""
+    import asyncio
+    from mcp_behave.bus import EventBus
+    from mcp_behave.protocol import ProtocolMonitor
+
+    store = TelemetryStore("wire", "fixture", state_dir=tmp_path)
+    monitor = ProtocolMonitor("wire", "fixture", EventBus(), store,
+                              log_content=log_content, enable_reverify=False,
+                              enable_content_scan=False)
+
+    async def run():
+        responses = [
+            {"result": {"isError": True, "content": [{"type": "text", "text": "synthetic tool failure"}]}},
+            {"result": {"content": [{"type": "text", "text": "synthetic result"}]}},
+            {"error": {"code": -32603, "message": "synthetic protocol error"}},
+        ]
+        for request_id, response in enumerate(responses, 1):
+            request = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                       "params": {"name": "fixture_read", "arguments": {}}}
+            await monitor.process_line(json.dumps(request).encode() + b"\n", "client_to_server", sync=True)
+            await monitor.process_line(json.dumps({"jsonrpc": "2.0", "id": request_id, **response}).encode() + b"\n", "server_to_client", sync=True)
+
+    try:
+        asyncio.run(run())
+    finally:
+        monitor.close()
+        store.close()
+    q = TelemetryQuery(tmp_path, include_details=True)
+    rows = q.query_runtime_events(kind="protocol_response")["events"]
+    assert len(rows) == 3
+    by_id = {r["request_id"]: r for r in rows}
+    assert by_id["1"]["jsonrpc_error"] is False
+    assert by_id["2"]["jsonrpc_error"] is False
+    assert by_id["3"]["jsonrpc_error"] is True
+    assert all(r["tool_outcome"] == "unknown" and "is_error" not in r for r in rows)
+    assert "synthetic tool failure" not in json.dumps(rows)
+    assert all("tool_outcome" not in r and "jsonrpc_error" not in r for r in q.query_runtime_events(kind="protocol_request")["events"])
+
+
+def test_invalid_or_missing_error_flag_remains_unknown(tmp_path):
+    store = TelemetryStore("s", "fixture", state_dir=tmp_path)
+    try:
+        for payload in ({"method": "tools/call"}, {"method": "tools/call", "is_error": 0},
+                        {"method": "initialize", "is_error": False}):
+            assert store.record(BehavioralEvent(event="protocol_response", kind="protocol_response", payload=payload))
+    finally:
+        store.close()
+    rows = TelemetryQuery(tmp_path).query_runtime_events(kind="protocol_response")["events"]
+    assert rows[0]["jsonrpc_error"] is False and "tool_outcome" not in rows[0]
+    assert all(r["jsonrpc_error"] is None and r["tool_outcome"] == "unknown" for r in rows[1:])
