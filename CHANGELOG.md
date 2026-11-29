@@ -2,6 +2,35 @@
 
 All notable changes to `mcp-behave` are documented in this file.
 
+## [0.6.0] - Unreleased
+
+### MCP Security Assistant
+
+- Added four read-only runtime telemetry investigation tools, bringing the MCP interface to seven tools.
+- Added server discovery, security overviews, session summaries and paginated runtime event queries.
+- Introduced bounded, read-only SQLite access with operator-controlled disclosure of runtime details.
+- Added parameter descriptions, validation constraints and MCP tool annotations.
+
+### Security Hardening
+
+- Removed implicit execution authorization from project-local configuration files.
+- Added default-denied remote endpoint and custom configuration path authorization.
+- Sanitized configuration scan results to avoid exposing raw credentials and command arguments.
+- Distinguished JSON-RPC errors from actual MCP tool execution outcomes.
+- Required explicit operator acknowledgement for unauthenticated HTTP transports.
+
+### Validation
+
+- 557 macOS regression tests passed.
+- 26 focused MCP server and telemetry tests passed.
+- Existing runtime proxy, native tracers, enforcement engine and database schema remain unchanged.
+
+### Limitations
+
+- Telemetry queries describe retained records, not guaranteed complete runtime history.
+- Historical telemetry cannot establish actual tool execution success from JSON-RPC response status alone.
+- Native runtime visibility depends on platform and tracing coverage.
+
 ## [0.5.8] - Unreleased (Release Candidate)
 
 A security correctness, telemetry attribution, and probe-coverage release candidate prepared on `release/v0.5.8` (not yet published).
