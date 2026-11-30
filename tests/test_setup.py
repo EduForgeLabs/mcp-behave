@@ -1,5 +1,7 @@
 import json
+import shlex
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -97,6 +99,38 @@ def test_rollback_refuses_new_edits(config, launcher):
     with pytest.raises(setup.SetupError, match='no longer matches'):
         setup.rollback(config, backup)
     assert config.read_bytes() == edited
+
+
+@pytest.mark.parametrize('launcher', [
+    setup.Launcher('/bin/uvx', ('mcp-behave@0.7.0',)),
+    setup.Launcher('/venv/bin/python', ('-m', 'mcp_behave.cli')),
+])
+def test_rollback_uses_the_selected_launcher(config, launcher, monkeypatch, capsys):
+    monkeypatch.setattr(setup, 'choose_launcher', lambda: launcher)
+    assert setup.main(['--config', str(config), '--server', 'local', '--no-assistant', '--yes']) == 0
+    out = capsys.readouterr().out
+    assert '  mcp-behave setup --config' not in out
+    line = next(line.strip() for line in out.splitlines() if line.strip().startswith(launcher.command))
+    argv = shlex.split(line)
+    assert argv[:len(launcher.prefix) + 2] == [launcher.command, *launcher.prefix, 'setup']
+    assert argv[argv.index('--config') + 1] == str(config)
+    assert Path(argv[argv.index('--rollback') + 1]).exists()
+
+
+def test_rollback_quotes_paths_with_spaces_and_quotes(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "a b'c"
+    folder.mkdir()
+    config = folder / 'client "1".json'
+    config.write_text(json.dumps({"mcpServers": {"local": {"command": "python", "args": ["-m", "fixture"]}}}) + '\n')
+    launcher = setup.Launcher('/bin/uvx', ('mcp-behave@0.7.0',))
+    monkeypatch.setattr(setup, 'choose_launcher', lambda: launcher)
+
+    assert setup.main(['--config', str(config), '--server', 'local', '--no-assistant', '--yes']) == 0
+    out = capsys.readouterr().out
+    line = next(line.strip() for line in out.splitlines() if line.strip().startswith('/bin/uvx'))
+    argv = shlex.split(line)
+    assert argv[argv.index('--config') + 1] == str(config)
+    assert Path(argv[argv.index('--rollback') + 1]).exists()
 
 
 def test_preview_staleness(config, launcher):

@@ -51,6 +51,10 @@ class Launcher:
         return [*self.prefix, *args]
 
 
+def rollback_command(launcher: Launcher, path: Path, backup: Path) -> str:
+    return shlex.join([launcher.command, *launcher.args('setup', '--config', str(path), '--rollback', str(backup))])
+
+
 def choose_launcher() -> Launcher:
     # uvx environments may be evicted; do not persist their interpreter paths.
     uvx = shutil.which("uvx")
@@ -341,8 +345,7 @@ def main(argv=None) -> int:
         print("If enabled, ask the security assistant: What MCP activity was recorded? Explain coverage gaps.")
         print("Setup is not proof of runtime coverage. Review retained telemetry before trusting findings.")
         print("Rollback (only if config has not changed since setup):")
-        print(f"  {shlex.join(['mcp-behave', 'setup', '--config', str(path), '--rollback', str(backup)])}")
-        print("  Use the same setup-enabled installation as this run (e.g. uv run mcp-behave).")
+        print(f"  {rollback_command(launcher, path, backup)}")
         return 0
     except (SetupError, OSError, EOFError, KeyboardInterrupt) as exc:
         # OS exceptions can include path details, but never dump the configuration.
