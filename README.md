@@ -95,7 +95,7 @@ uvx mcp-behave@0.7.0 wrap --server my-server -- python -m your_mcp_server
 
 > What MCP activity was recorded? Investigate the latest session and explain any coverage gaps.
 
-![Wrap and Serve demo](assets/wrap-serve.gif)
+
 
 [Wrap + Serve walkthrough](examples/demo/WRAP_SERVE.md)
 
