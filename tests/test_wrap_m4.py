@@ -28,6 +28,7 @@ from mcp_behave.events import (
     EVENT_FILE_WRITE,
     EVENT_PROCESS_EXEC,
     EVIDENCE_TIER_OBSERVED,
+    EVIDENCE_TIER_CORRELATED,
     KIND_OS_TRACING,
     SEVERITY_CRITICAL,
     SEVERITY_HIGH,
@@ -236,8 +237,7 @@ def test_wrap_m4_tool_read_only_violation(tmp_path):
             list_req = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode() + b"\n"
             client_reader.feed_data(init_req + list_req)
             await writer.wait_for_response(2, timeout=5.0)
-            # Yield briefly so ProtocolMonitor's background worker commits tools_baseline
-            await asyncio.sleep(0.02)
+            # The ordered response boundary commits the manifest before forwarding it.
             call_req = json.dumps({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -264,28 +264,54 @@ def test_wrap_m4_tool_read_only_violation(tmp_path):
 
     asyncio.run(run())
 
-    # Verify SQLite recorded policy_violation
+    # The protocol and native datagrams use independent transports. An immediate
+    # response can be received before the queued native write is processed. In
+    # that case the finding must be correlated, not falsely marked observed.
+    assert Path(target_write_file).read_text() == "data"
     db_file = tmp_path / "telemetry.db"
     assert db_file.exists()
-    conn = sqlite3.connect(str(db_file))
-    cur = conn.cursor()
-    rows = cur.execute(
-        "SELECT kind, evidence_tier, payload_json FROM events WHERE kind = 'policy_violation'"
-    ).fetchall()
-    conn.close()
-
-    assert len(rows) >= 1
-    found = False
-    for kind, tier, payload_str in rows:
-        payload = json.loads(payload_str)
-        if payload.get("category") == "read_only_violation":
-            found = True
+    with sqlite3.connect(db_file) as conn:
+        rows = conn.execute(
+            "SELECT id, ts, kind, evidence_tier, request_id, payload_json "
+            "FROM events ORDER BY id"
+        ).fetchall()
+    events = [(i, ts, kind, tier, req, json.loads(payload))
+              for i, ts, kind, tier, req, payload in rows]
+    writes = [e for e in events if e[2] == "file_write"
+              and e[5].get("target") == target_write_file]
+    assert writes, "The native tracer did not capture the actual target write"
+    findings = [e for e in events if e[2] == "policy_violation"
+                and e[5].get("category") == "read_only_violation"
+                and e[5].get("target") == target_write_file]
+    assert findings, "The captured read-only write did not produce a policy violation"
+    for finding in findings:
+        _, ts, _, tier, req, payload = finding
+        assert req == "3"
+        assert payload.get("tool") == "read_doc"
+        assert payload.get("would_block") is True
+        assert payload.get("declared_read_only") is True
+        assert payload.get("action") == "file_write"
+        matching = [e for e in writes if e[1] == ts and e[3] == tier and e[4] == req]
+        assert len(matching) == 1, "Finding must match a native event with the same request and tier"
+        native = matching[0][5]
+        assert native.get("current_tool") == "read_doc"
+        # A lower evidence tier is valid only for this specific ordering boundary,
+        # not as a blanket exemption for transport loss, missed calls or ambiguity.
+        assert not any(e[2] in ("telemetry_drop", "attribution_gap", "attribution_incomplete")
+                       and e[0] <= matching[0][0] for e in events), events
+        assert not native.get("ambiguous")
+        assert not native.get("evicted_calls_active_risk")
+        assert not native.get("unparseable_protocol_messages")
+        assert not native.get("telemetry_drop_events")
+        if tier == EVIDENCE_TIER_CORRELATED:
+            assert native.get("protocol_boundary_pending") is True
+            assert native.get("attribution_incomplete") is True
+            assert payload.get("attribution_incomplete") is True
+        else:
             assert tier == EVIDENCE_TIER_OBSERVED
-            assert payload.get("tool") == "read_doc"
-            assert payload.get("would_block") is True
-            assert payload.get("declared_read_only") is True
-            break
-    assert found, f"read_only_violation not found in {rows}"
+            assert not native.get("protocol_boundary_pending")
+            assert not native.get("attribution_incomplete")
+            assert not payload.get("attribution_incomplete")
 
 
 def test_wrap_m4_tool_read_only_legitimate_write(tmp_path):

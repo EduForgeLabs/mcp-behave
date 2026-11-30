@@ -34,6 +34,7 @@ WRAP_VALUE_OPTIONS = {
     "--canary-dir",
     "--state-dir",
     "--server-id",
+    "--server",
     "-c",
     "--config",
 }
@@ -107,25 +108,31 @@ def get_client_config_targets(
     return candidates
 
 
-def is_server_wrapped(server_def: Dict[str, Any]) -> bool:
-    """Determine whether a server configuration dictionary is wrapped by mcp-behave."""
+def _wrap_index(server_def: Dict[str, Any]) -> Optional[int]:
+    """Index of the wrap subcommand for supported launcher forms."""
     if not isinstance(server_def, dict):
-        return False
-    cmd = str(server_def.get("command", "")).strip()
+        return None
+    cmd = server_def.get("command", "")
     args = server_def.get("args", [])
-    if not isinstance(args, list):
-        return False
+    if not isinstance(cmd, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return None
+    base = Path(cmd).name.lower()
+    if base in ("mcp-behave", "mcp-behave.exe") and args[:1] == ["wrap"]:
+        return 0
+    if base in ("uvx", "uvx.exe") and len(args) >= 2 and args[1] == "wrap":
+        if args[0] == "mcp-behave" or args[0].startswith("mcp-behave@"):
+            return 1
+    if args[:3] == ["-m", "mcp_behave.cli", "wrap"] or args[:3] == ["-m", "mcp_behave", "wrap"]:
+        return 2
+    # Preserve detection of previous runner forms supported by the installer.
+    if len(args) >= 3 and "mcp_behave" in " ".join(args[:3]) and "wrap" in args:
+        return args.index("wrap")
+    return None
 
-    cmd_base = Path(cmd).name.lower()
-    if cmd_base in ("mcp-behave", "mcp-behave.exe") or cmd == "mcp-behave":
-        if args and args[0] == "wrap":
-            return True
 
-    # Check for direct python / uvx runner wrappers
-    if args and len(args) >= 3 and "mcp_behave" in " ".join(args[:3]) and "wrap" in args:
-        return True
-
-    return False
+def is_server_wrapped(server_def: Dict[str, Any]) -> bool:
+    """Recognize direct, module and version-pinned uvx wrappers."""
+    return _wrap_index(server_def) is not None
 
 
 def unwrap_server_definition(server_def: Dict[str, Any]) -> Dict[str, Any]:
@@ -148,7 +155,7 @@ def unwrap_server_definition(server_def: Dict[str, Any]) -> Dict[str, Any]:
         return unwrapped
 
     # Pattern B: Legacy or manual wrap without "--"
-    i = 1  # Skip "wrap"
+    i = _wrap_index(server_def) + 1  # Skip launcher prefix and "wrap"
     orig_cmd = None
     orig_args: List[str] = []
     while i < len(args):
@@ -207,6 +214,9 @@ def extract_wrapper_options(server_def: Dict[str, Any]) -> Dict[str, Any]:
         return {"wrapped": False}
 
     args = list(server_def.get("args", []))
+    args = args[_wrap_index(server_def) + 1:]
+    if "--" in args:
+        args = args[:args.index("--")]
     enforce = "--enforce" in args
     sandbox = "none"
     if "--sandbox" in args:

@@ -62,6 +62,7 @@ def _build_parser():
                     "  `mcp-behave wrap` runs an inline transparent behavioral proxy with lockfile enforcement\n"
                     "  `mcp-behave install` installs mcp-behave wrapper into MCP client configurations\n"
                     "  `mcp-behave uninstall` safely unwraps servers in MCP client configurations\n"
+                    "  `mcp-behave setup` previews and configures local monitoring and the security assistant\n"
                     "  `mcp-behave status` inspects client configuration wrapping and lockfile status\n"
                     "  `mcp-behave init` generates a committed baseline behavior lockfile (mcp-behave.lock)\n"
                     "  `mcp-behave check` diffs live server behavior against mcp-behave.lock in CI\n"
@@ -185,7 +186,7 @@ def _exit_code(findings: list, fail_on: str) -> int:
     return 3 if any(SEV_RANK.get(s, 0) >= threshold for s, _ in findings) else 0
 
 
-SUBCOMMANDS = {"init", "check", "push", "serve", "scan-configs", "audit-configs", "inspect", "lint", "wrap", "approve", "install", "uninstall", "status"}
+SUBCOMMANDS = {"init", "check", "push", "serve", "scan-configs", "audit-configs", "inspect", "lint", "wrap", "approve", "install", "uninstall", "status", "setup"}
 
 
 def main(argv=None):
@@ -232,6 +233,9 @@ def main(argv=None):
         elif sub == "approve":
             from . import approve as approve_mod
             return approve_mod.main_approve(rest)
+        elif sub == "setup":
+            from . import setup as setup_mod
+            return setup_mod.main(rest)
         elif sub == "install":
             from . import install as install_mod
             return install_mod.main_install(rest)

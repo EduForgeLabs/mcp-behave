@@ -32,6 +32,26 @@ mcp-behave helps reveal that gap:
 
 *Illustrative examples, not findings against a particular server.*
 
+## Quick setup
+
+Configure monitoring and the security assistant in one step:
+
+​```bash
+uvx mcp-behave@0.7.0 setup
+​```
+
+Supports Claude Desktop, Claude Code, Cursor, Codex,
+Antigravity, Gemini CLI, VS Code, Cline, Roo Code,
+Windsurf and Zed.
+
+Preview changes without modifying your configuration:
+
+​```bash
+uvx mcp-behave@0.7.0 setup --dry-run
+​```
+
+[Setup guide](docs/setup.md)
+
 ## Try it yourself
 
 **No AI client, API key or existing MCP server required.** Use a controlled synthetic fixture that simulates a server update: the tool metadata and response stay the same, but its runtime behavior changes.
@@ -87,6 +107,15 @@ The audit discovers tools, exercises their schemas and reports observed runtime 
 > **Safety:** An audit executes target code and may invoke mutating tools. Use synthetic data in a disposable environment. For an untrusted target, use an isolated container or VM with appropriate filesystem and network restrictions. Canary HOME redirection is not a sandbox, and `--sandbox auto` can fall back to unsandboxed execution.
 
 ### Monitor your AI client
+
+**Guided setup (development preview):** configure monitoring and the optional local security assistant together, with a preview and private rollback backup. From a repository checkout, run:
+
+```bash
+uv run mcp-behave setup --dry-run
+uv run mcp-behave setup
+```
+
+The wizard is not yet part of the published v0.6.0 package. See the [setup guide](docs/setup.md) for supported clients, prerequisites and rollback. It does not verify native tracing or start target servers.
 
 **`wrap` is the runtime monitoring proxy.** Unlike a one-time audit, it observes supported native file, network and process activity while your AI client calls MCP tools.
 

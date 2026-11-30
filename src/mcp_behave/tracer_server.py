@@ -433,6 +433,16 @@ class TracerServer:
         Returns True when the socket receive queue is drained (BlockingIOError),
         or False if max_packets was reached or an error/stopped state occurred.
         """
+        return self._drain_available(max_packets)
+
+    def drain_boundary(self, max_packets: int = 256) -> bool:
+        """Drain already queued native events before changing a tool boundary.
+
+        Empty queue is not a guarantee that all producers have finished sending.
+        """
+        return self._drain_available(max_packets)
+
+    def _drain_available(self, max_packets: int) -> bool:
         self.last_drain_error = None
         if self._stopped or not self._server_sock:
             return False

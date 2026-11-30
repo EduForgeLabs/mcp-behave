@@ -192,6 +192,22 @@ class AttributionEngine:
         if gap_evt and self.on_event_fn:
             self.on_event_fn(gap_evt)
 
+    def record_ordering_gap(self, reason: str) -> None:
+        """Record uncertainty when a protocol/native ordering boundary fails."""
+        now = time.time()
+        gap_evt = None
+        with self._lock:
+            self._unparseable_gap_active = True
+            self.incomplete_attribution = True
+            if self._should_emit_gap_locked(reason, now):
+                gap_evt = self._build_incomplete_event(
+                    reason, "Protocol/native ordering boundary could not be established; "
+                    "attribution coverage is incomplete.", timestamp=now,
+                    extra={"source": "protocol_ordering"},
+                )
+        if gap_evt and self.on_event_fn:
+            self.on_event_fn(gap_evt)
+
     def _record_telemetry_loss_locked(
         self,
         *,
@@ -516,7 +532,7 @@ class AttributionEngine:
                 )
         return None
 
-    def attribute_os_event(self, event: BehavioralEvent) -> Tuple[BehavioralEvent, List[BehavioralEvent]]:
+    def attribute_os_event(self, event: BehavioralEvent, *, ordering_uncertain: bool = False) -> Tuple[BehavioralEvent, List[BehavioralEvent]]:
         """Attribute an incoming OS syscall event and evaluate policy violations.
 
         Returns:
@@ -559,7 +575,9 @@ class AttributionEngine:
                 or bool(self._evicted_read_only_tools)
                 or bool(self._evicted_closed_world_tools)
             )
-            degraded = has_eviction_uncertainty or self._unparseable_gap_active or self._telemetry_gap_active
+            degraded = has_eviction_uncertainty or self._unparseable_gap_active or self._telemetry_gap_active or ordering_uncertain
+            if ordering_uncertain:
+                event.payload["protocol_boundary_pending"] = True
 
             event.server_id = self.server_id
 

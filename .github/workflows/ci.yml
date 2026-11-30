@@ -29,13 +29,63 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Use managed Python for native macOS tracing
+        if: runner.os == 'macOS'
+        run: |
+          python -m pip install uv
+          uv python install "${{ matrix.python-version }}"
+          uv venv --seed --managed-python --python "${{ matrix.python-version }}" .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Install strace (Linux only)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y strace
       - name: Install package + test deps
-        run: pip install -e ".[test]"
+        run: python -m pip install -e ".[test]"
+      - name: Verify real native tracing on macOS
+        if: runner.os == 'macOS'
+        run: |
+          python - <<'PYTHON'
+          import asyncio, os, sys, uuid
+          from mcp_behave.launcher import get_tracer_environment
+          from mcp_behave.tracer_server import TracerServer
+
+          async def check():
+              env, reason = get_tracer_environment(sys.executable, enable_trace=True)
+              if reason or not env:
+                  raise SystemExit(f"CI Python cannot be interposed: {sys.executable}: {reason}")
+              tracer = TracerServer(uuid.uuid4().hex, lambda event: None)
+              proc = None
+              try:
+                  child_env = {**os.environ, **env, **tracer.start()}
+                  proc = await asyncio.create_subprocess_exec(
+                      sys.executable, "-c", "import sys; sys.stdin.read()",
+                      stdin=asyncio.subprocess.PIPE, env=child_env,
+                  )
+                  if not await tracer.wait_for_pid_handshake(proc.pid, timeout=5.0):
+                      raise SystemExit(f"No native tracer handshake from {sys.executable}")
+                  print(f"Native tracing preflight passed: {sys.executable}")
+              finally:
+                  try:
+                      if proc is not None and proc.returncode is None:
+                          proc.stdin.close()
+                          try:
+                              await asyncio.wait_for(proc.wait(), timeout=5.0)
+                          except asyncio.TimeoutError:
+                              proc.kill()
+                              await proc.wait()
+                  finally:
+                      tracer.close()
+
+          asyncio.run(check())
+          PYTHON
+      - name: Configure Linux tracer socket capacity
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w net.unix.max_dgram_qlen=1024
+          sysctl net.unix.max_dgram_qlen
+
       - name: Run tests
-        run: pytest -v
+        run: python -m pytest -v
 
   build:
     runs-on: ubuntu-latest

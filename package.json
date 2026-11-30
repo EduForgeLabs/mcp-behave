@@ -1,8 +1,8 @@
 {
   "name": "mcp-behave",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "mcpName": "io.github.navid72m/mcp-behave",
-  "description": "Runtime behavioral auditor for MCP servers — scope-violation detection via native libc interposition & runtime tracing",
+  "description": "Runtime behavioral auditor for MCP servers \u2014 scope-violation detection via native libc interposition & runtime tracing",
   "main": "bin/mcp-behave.js",
   "bin": "./bin/mcp-behave.js",
   "files": [

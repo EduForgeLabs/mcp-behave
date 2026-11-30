@@ -72,10 +72,15 @@ def send_macos_notification(title: str, message: str) -> None:
         pass
 
 
+class _ClientLine(bytes):
+    """Distinguish client lines from internally generated probe requests."""
+
+
 async def child_stdin_writer(
     queue: asyncio.Queue[Optional[bytes]],
     writer: asyncio.StreamWriter,
     should_abort: Optional[Callable[[], bool]] = None,
+    observe_request=None,
 ) -> None:
     """Single serialized writer for child stdin.
 
@@ -90,6 +95,10 @@ async def child_stdin_writer(
                 return
             if should_abort is not None and should_abort():
                 return
+            if observe_request is not None and isinstance(line_bytes, _ClientLine):
+                await observe_request(line_bytes)
+                if should_abort is not None and should_abort():
+                    return
             writer.write(line_bytes)
             await writer.drain()
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -105,6 +114,7 @@ async def client_to_server_pump(
     stop_event: asyncio.Event,
     enforcer: Optional[PolicyEnforcer] = None,
     client_writer: Optional[asyncio.StreamWriter] = None,
+    ordered: bool = False,
 ) -> None:
     """Stream NDJSON lines from client stdin into child server stdin queue."""
     framer = StreamingFramer(reader)
@@ -136,11 +146,12 @@ async def client_to_server_pump(
             if stop_event.is_set():
                 break
 
-            # 1. Hot path: Forward complete line to serialized child stdin writer queue
-            await stdin_queue.put(line_bytes)
-
-            # 2. Off hot path: Parse, correlate, and record telemetry
-            monitor.enqueue_line(line_bytes, "client_to_server")
+            if ordered:
+                # Observation happens in the serialized writer immediately before dispatch.
+                await stdin_queue.put(_ClientLine(line_bytes))
+            else:
+                await stdin_queue.put(line_bytes)
+                monitor.enqueue_line(line_bytes, "client_to_server")
     except Exception:
         stop_event.set()
         raise
@@ -152,6 +163,7 @@ async def server_to_client_pump(
     monitor: ProtocolMonitor,
     stop_event: asyncio.Event,
     enforcer: Optional[PolicyEnforcer] = None,
+    observe_response=None,
 ) -> None:
     """Stream NDJSON lines from child server stdout to client stdout."""
     framer = StreamingFramer(reader)
@@ -163,7 +175,10 @@ async def server_to_client_pump(
             # Check if this line is a response to an active proxy synthetic probe
             if monitor.is_synthetic_probe_response(line_bytes):
                 # Never forward synthetic probe responses to client stdout
-                monitor.enqueue_line(line_bytes, "server_to_client")
+                if observe_response is not None:
+                    await observe_response(line_bytes)
+                else:
+                    monitor.enqueue_line(line_bytes, "server_to_client")
                 continue
 
             eff_line_bytes = line_bytes
@@ -173,6 +188,9 @@ async def server_to_client_pump(
                     monitor.bus.publish_sync(enf_evt)
                     monitor.telemetry.record(enf_evt)
                     monitor._emit_alert(enf_evt)
+
+            if observe_response is not None:
+                await observe_response(eff_line_bytes)
 
             out_line_bytes = monitor.restore_translated_server_response(eff_line_bytes)
 
@@ -184,7 +202,8 @@ async def server_to_client_pump(
                 break
 
             # 2. Off hot path: Parse, correlate, and record telemetry
-            monitor.enqueue_line(eff_line_bytes, "server_to_client")
+            if observe_response is None:
+                monitor.enqueue_line(eff_line_bytes, "server_to_client")
     finally:
         stop_event.set()
 
@@ -388,6 +407,49 @@ async def run_proxy(
         if stdin_queue is not None:
             stdin_queue.put_nowait(None)
 
+    boundary_lock = asyncio.Lock()
+    response_pending = False
+
+    def boundary_gap(reason):
+        attribution_engine.record_ordering_gap(reason)
+        if enforce and fail_mode == "fail-closed":
+            _trigger_fail_closed(reason)
+
+    def drain_boundary():
+        # Real tracers expose a separate boundary drain; shutdown retains its own budget.
+        drain = getattr(tracer_server, "drain_boundary", None)
+        if drain is not None and not drain():
+            boundary_gap("native_boundary_drain_incomplete")
+
+    async def observe_request(line):
+        async with boundary_lock:
+            actions = await monitor.prepare_boundary(line, "client_to_server")
+            if actions is None:
+                boundary_gap("protocol_request_boundary_unavailable")
+                return
+            # Do not attribute already queued events to a not-yet-dispatched call.
+            drain_boundary()
+            if not enforcement_failed:
+                monitor.apply_boundary(actions)
+
+    async def observe_response(line):
+        nonlocal response_pending
+        # Receipt of a response does not prove native datagrams were produced
+        # before it. Treat events drained at this boundary as correlated.
+        response_pending = True
+        try:
+            drain_boundary()
+            async with boundary_lock:
+                actions = await monitor.prepare_boundary(line, "server_to_client")
+                if actions is None:
+                    boundary_gap("protocol_response_boundary_unavailable")
+                    return
+                # Events arriving after receipt have ambiguous ordering, not observed attribution.
+                drain_boundary()
+                monitor.apply_boundary(actions)
+        finally:
+            response_pending = False
+
     tracer_finalized = False
     shutdown_gap_reason: Optional[str] = None
 
@@ -582,7 +644,7 @@ async def run_proxy(
             def on_attribution_gap(gap_evt: BehavioralEvent) -> None:
                 gap_evt.session_id = session_id
                 bus.publish_sync(gap_evt)
-                if (gap_evt.payload or {}).get("source") == "tracer_shutdown" and hasattr(telemetry, "record_critical"):
+                if (gap_evt.payload or {}).get("source") in ("tracer_shutdown", "protocol_ordering") and hasattr(telemetry, "record_critical"):
                     telemetry.record_critical(gap_evt, timeout=0.5)
                 else:
                     telemetry.record(gap_evt)
@@ -641,7 +703,7 @@ async def run_proxy(
             tracing_reason = None
 
             def on_os_event(evt: BehavioralEvent) -> None:
-                attributed_evt, violations = attribution_engine.attribute_os_event(evt)
+                attributed_evt, violations = attribution_engine.attribute_os_event(evt, ordering_uncertain=response_pending)
                 bus.publish_sync(attributed_evt)
                 telemetry.record(attributed_evt)
                 for v in violations:
@@ -923,14 +985,17 @@ async def run_proxy(
                     client_writer = asyncio.StreamWriter(w_transport, w_protocol, None, loop)
 
                 writer_task = start_task(child_stdin_writer(
-                    stdin_queue, child_proc.stdin, lambda: enforcement_failed
+                    stdin_queue, child_proc.stdin, lambda: enforcement_failed,
+                    observe_request if tracer_server is not None else None,
                 ))
                 c2s_task = start_task(client_to_server_pump(
                     client_reader, stdin_queue, monitor, stop_event,
                     enforcer=enforcer, client_writer=client_writer,
+                    ordered=tracer_server is not None,
                 ))
                 s2c_task = start_task(server_to_client_pump(
                     child_proc.stdout, client_writer, monitor, stop_event, enforcer=enforcer,
+                    observe_response=observe_response if tracer_server is not None else None,
                 ))
                 start_task(wait_for_root_exit(child_proc))
                 signal_task = start_task(stop_event.wait())
