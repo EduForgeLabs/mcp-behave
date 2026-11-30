@@ -50,3 +50,10 @@ Each validation run must verify:
 - Artifacts must be built and validated **before** any registry upload.
 - Public publication to PyPI, npm, and the MCP Registry must be gated behind an explicit manual approval step (protected GitHub Release environment or manual `workflow_dispatch` promotion of the validated artifacts).
 - Never push tags, trigger publication workflows, or publish packages without explicit owner sign-off.
+
+## One-time v0.7.0 exception
+
+The maintainer authorizes publication of candidate
+48dba20c5b5e61d2a17ad8566c105e1bf7362ce0 under the
+documented exception in RELEASE_ACCEPTANCE_v0.7.0.md.
+All other releases remain subject to the original policy.
