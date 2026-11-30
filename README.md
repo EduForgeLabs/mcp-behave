@@ -54,9 +54,15 @@ The demo pins v0.6.0 and the tested MCP SDK. The first run downloads dependencie
 2. The unchanged server passes verification.
 3. The simulated update writes a synthetic file. The real `check` command must identify that exact write, return exit code `3`, and report the same manifest hash.
 
-This is detection, not prevention. If tracing is unavailable or the expected evidence is missing, the demo reports an inconclusive result rather than a pass. [Demo details and troubleshooting](examples/demo/README.md) · [Existing CLI demonstration (GIF)](demo.gif)
+This is detection, not prevention. If tracing is unavailable or the expected evidence is missing, the demo reports an inconclusive result rather than a pass. [Demo details and troubleshooting](examples/demo/README.md)
 
 ## Use it with your own MCP server
+
+| Workflow | When to use it |
+| --- | --- |
+| **[Audit](#audit-before-connecting)** | Before connecting: probe declared versus observed behavior. |
+| **[Wrap](#monitor-your-ai-client)** | During execution: observe live tool calls and runtime activity. |
+| **[Serve](#ask-your-ai-assistant)** | Investigate retained activity from your AI client. |
 
 Install or run a published version:
 
@@ -82,14 +88,55 @@ The audit discovers tools, exercises their schemas and reports observed runtime 
 
 ### Monitor your AI client
 
-Already using Claude Desktop? Start by checking the configuration and previewing a change. Replace `filesystem` with the actual configured server name:
+**`wrap` is the runtime monitoring proxy.** Unlike a one-time audit, it observes supported native file, network and process activity while your AI client calls MCP tools.
+
+#### Option A — Wrap a local stdio server manually
+
+Prefix your existing launch command with `mcp-behave wrap`:
+
+```bash
+uvx mcp-behave@0.6.0 wrap --server my-server -- python -m your_mcp_server
+```
+
+Use this as your MCP client's launch command, not as an interactive terminal application. For a controlled filesystem example (requires Node.js/npm):
+
+```bash
+mkdir -p /tmp/mcpb-demo-files
+uvx mcp-behave@0.6.0 wrap --server filesystem-demo \
+  -- npx -y @modelcontextprotocol/server-filesystem@2.4.1 /tmp/mcpb-demo-files
+```
+
+Example MCP client configuration for the same command:
+
+```json
+{
+  "mcpServers": {
+    "filesystem-demo": {
+      "command": "uvx",
+      "args": [
+        "mcp-behave@0.6.0", "wrap",
+        "--server", "filesystem-demo",
+        "--", "npx", "-y",
+        "@modelcontextprotocol/server-filesystem@2.4.1",
+        "/tmp/mcpb-demo-files"
+      ]
+    }
+  }
+}
+```
+
+Create the fixture directory first. Merge this entry into your existing client configuration. If the client cannot find `uvx` or `npx`, use their absolute paths (`command -v uvx`, `command -v npx`) and ensure Node.js is on the client's PATH. Restart the client and ask it to create a synthetic `hello.txt` in the fixture directory. The example enables monitoring, not enforcement or OS isolation.
+
+#### Option B — Automatically configure an existing server
+
+Already using Claude Desktop? Check the configuration and preview changes. Replace `filesystem` with the actual configured server name:
 
 ```bash
 uvx mcp-behave@0.6.0 status --client claude
 uvx mcp-behave@0.6.0 install filesystem --client claude --dry-run
 ```
 
-If the preview is correct, enable monitoring, then restart the client and use its MCP tools normally:
+If the preview is correct, enable monitoring, then restart the client:
 
 ```bash
 uvx mcp-behave@0.6.0 install filesystem --client claude
@@ -101,7 +148,16 @@ Undo the integration:
 uvx mcp-behave@0.6.0 uninstall filesystem --client claude
 ```
 
-`wrap` is an MCP stdio proxy launched by the client, not an interactive terminal shell. It records retained telemetry in JSONL and SQLite. With default settings, the state directory is `$XDG_STATE_HOME/mcp-behave` or `~/.local/state/mcp-behave`. For other clients and manual configurations, see [integration examples](examples/integrations/README.md) and the [CLI reference](https://github.com/navid72m/mcp-behave/blob/v0.5.8/README.md).
+#### Where does the telemetry go?
+
+```text
+~/.local/state/mcp-behave/
+├── sessions/
+│   └── <session-id>.jsonl
+└── telemetry.db
+```
+
+The default follows `$XDG_STATE_HOME` when set. Use `--state-dir /absolute/path/to/state` to choose a different location. Telemetry may contain private information; keep it local and review coverage before drawing conclusions. For other clients, see [integration examples](examples/integrations/README.md).
 
 ### Ask your AI assistant
 
@@ -123,6 +179,10 @@ Merge the entry into your existing configuration rather than replacing your serv
 > What MCP server activity was recorded in the last 24 hours? Investigate the latest session and explain any coverage gaps.
 
 The assistant can list recorded servers, summarize retained sessions, query event categories and surface reported telemetry gaps. It does not infer complete coverage, live server status or tool success from incomplete records. Detailed runtime fields are opt-in and may contain sensitive or adversarial content; keep the assistant local and trusted. Active audit execution is denied by default unless the operator explicitly authorizes it.
+
+**Try both together:** [Wrap + Serve walkthrough](examples/demo/WRAP_SERVE.md) or run `uv run --managed-python --script examples/demo/wrap_serve.py` from a clone to exercise the real MCP protocol without an AI client.
+
+![Wrap and Serve demonstration](assets/wrap-serve.gif)
 
 ## How it works
 
