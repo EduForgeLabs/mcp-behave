@@ -4,7 +4,9 @@
 
 # mcp-behave
 
-**See what your MCP servers actually do at runtime.** Audit them before connecting them to an AI agent, monitor live tool calls, and enforce reviewed behavioral policies.
+**Know what your MCP servers actually do — not just what they say they do.**
+
+An open-source runtime security auditor for the Model Context Protocol (MCP). Observe file access, network connections and process activity; detect behavioral drift; and investigate retained activity directly from your AI assistant.
 
 [![CI](https://github.com/navid72m/mcp-behave/actions/workflows/ci.yml/badge.svg)](https://github.com/navid72m/mcp-behave/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/mcp-behave.svg)](https://pypi.org/project/mcp-behave/)
@@ -14,171 +16,174 @@
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/mcp-behave?period=total&units=ABBREVIATION&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/mcp-behave)
 [![npm downloads](https://img.shields.io/npm/dw/mcp-behave)](https://www.npmjs.com/package/mcp-behave)
 
-[Quick start](#quick-start) · [Runtime monitoring](#2-monitor-your-ai-client) · [Validation](#validation) · [Documentation](#documentation) · [Discussions](https://github.com/navid72m/mcp-behave/discussions)
+[Try the demo](#try-it-yourself) · [Monitor your client](#monitor-your-ai-client) · [Ask your AI assistant](#ask-your-ai-assistant) · [Docs](#documentation) · [Give feedback](#help-shape-the-project)
 
-<p align="center">
-  <a href="demo.gif"><img src="demo.gif" alt="mcp-behave terminal demonstration" width="800" /></a>
-</p>
+## Why mcp-behave?
 
-## Quick start
+An MCP tool can declare itself read-only, yet the code behind it may write files, launch processes or access the network. Tool descriptions and annotations are useful hints, not an enforcement boundary. A server update can also change runtime behavior without changing its tool descriptions.
 
-Run without permanent installation using [uvx](https://docs.astral.sh/uv/), or install with pip or npm:
+mcp-behave helps reveal that gap:
+
+| What a tool declares | What runtime observation may reveal |
+| --- | --- |
+| “Read a document” | Expected file reads |
+| `readOnlyHint: true` | An unexpected file write |
+| “Works locally” | A connection to an external host |
+
+*Illustrative examples, not findings against a particular server.*
+
+## Try it yourself
+
+**No AI client, API key or existing MCP server required.** Use a controlled synthetic fixture that simulates a server update: the tool metadata and response stay the same, but its runtime behavior changes.
+
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/), a compatible macOS/Linux runtime and a C compiler (Xcode Command Line Tools on macOS; a build toolchain such as `build-essential` on Debian/Ubuntu).
 
 ```bash
-uvx mcp-behave --version
+git clone https://github.com/navid72m/mcp-behave.git
+cd mcp-behave
+uv run --managed-python --script examples/demo/demo.py
+```
+
+![mcp-behave behavioral drift demo](assets/quickstart.gif)
+
+The demo pins v0.6.0 and the tested MCP SDK. The first run downloads dependencies and may install Python 3.12; subsequent runs can reuse the cache. It does not modify your MCP client configuration.
+
+**What you'll see:**
+
+1. A clean behavioral baseline is recorded.
+2. The unchanged server passes verification.
+3. The simulated update writes a synthetic file. The real `check` command must identify that exact write, return exit code `3`, and report the same manifest hash.
+
+This is detection, not prevention. If tracing is unavailable or the expected evidence is missing, the demo reports an inconclusive result rather than a pass. [Demo details and troubleshooting](examples/demo/README.md) · [Existing CLI demonstration (GIF)](demo.gif)
+
+## Use it with your own MCP server
+
+Install or run a published version:
+
+```bash
+uvx mcp-behave@0.6.0 --version
 # or
-pip install mcp-behave
-# or
-npm install -g mcp-behave
+python -m pip install mcp-behave==0.6.0
 ```
 
-The npm package launches the Python implementation. Native tracing supports compatible macOS and Linux runtimes; building the interposer requires a C compiler.
+An [npm launcher](https://www.npmjs.com/package/mcp-behave) is also available. It delegates to Python and does not currently guarantee a matching Python package version. Prefer a pinned `uvx` or pip installation when reproducibility matters.
 
-### 1. Audit a server
+### Audit before connecting
 
-Discover MCP capabilities, exercise them with schema-aware inputs, and compare declared metadata with observed file, network and process activity.
+Replace the example target with the command that normally launches your MCP server:
 
 ```bash
-uvx mcp-behave audit python -m my_mcp_server
+uvx mcp-behave@0.6.0 audit -- python -m your_mcp_server
 ```
 
-> **Safety:** Audits execute server code and may invoke mutating tools. Use synthetic data in a disposable environment. Canary HOME redirection is not OS isolation; sandboxing is off by default. For untrusted targets, use a suitable isolated container or VM. Audit `--sandbox auto` may fall back to unsandboxed execution.
+The audit discovers tools, exercises their schemas and reports observed runtime activity, findings and confidence limitations. Use `--json` or `--sarif` for machine-readable output.
 
-### 2. Monitor your AI client
+> **Safety:** An audit executes target code and may invoke mutating tools. Use synthetic data in a disposable environment. For an untrusted target, use an isolated container or VM with appropriate filesystem and network restrictions. Canary HOME redirection is not a sandbox, and `--sandbox auto` can fall back to unsandboxed execution.
 
-Already using Claude Desktop, Claude Code or Cursor? Preview configuration changes, then wrap one existing server (replace `filesystem` with its configured name):
+### Monitor your AI client
+
+Already using Claude Desktop? Start by checking the configuration and previewing a change. Replace `filesystem` with the actual configured server name:
 
 ```bash
-uvx mcp-behave status --client claude
-uvx mcp-behave install filesystem --client claude --dry-run
-uvx mcp-behave install filesystem --client claude
+uvx mcp-behave@0.6.0 status --client claude
+uvx mcp-behave@0.6.0 install filesystem --client claude --dry-run
 ```
 
-Restart the client and use its MCP tools normally. To undo the integration:
+If the preview is correct, enable monitoring, then restart the client and use its MCP tools normally:
 
 ```bash
-uvx mcp-behave uninstall filesystem --client claude
+uvx mcp-behave@0.6.0 install filesystem --client claude
 ```
 
-Or configure the stdio proxy manually. Example for a controlled filesystem fixture:
+Undo the integration:
 
 ```bash
-mkdir -p /tmp/mcpb-fixture
-uvx mcp-behave wrap --server filesystem --state-dir /tmp/mcpb-logs \
-  -- npx -y @modelcontextprotocol/server-filesystem@2.4.1 /tmp/mcpb-fixture
+uvx mcp-behave@0.6.0 uninstall filesystem --client claude
 ```
 
-`wrap` is launched by an MCP client, not used as an interactive shell. It forwards JSON-RPC and records session telemetry (JSONL and SQLite). With the explicit state directory above, session logs are in `/tmp/mcpb-logs/sessions/`.
+`wrap` is an MCP stdio proxy launched by the client, not an interactive terminal shell. It records retained telemetry in JSONL and SQLite. With default settings, the state directory is `$XDG_STATE_HOME/mcp-behave` or `~/.local/state/mcp-behave`. For other clients and manual configurations, see [integration examples](examples/integrations/README.md) and the [CLI reference](https://github.com/navid72m/mcp-behave/blob/v0.5.8/README.md).
 
-```text
-AI client <--> mcp-behave wrap <--> MCP server
-                    |
-                    +-- Protocol monitoring & policy checks
-                    +-- Native runtime events & tool attribution
-                    +-- Session telemetry
-```
+### Ask your AI assistant
 
-Example from a post-release macOS filesystem test (selected event fields):
+**New in v0.6.0:** query the retained runtime telemetry through MCP. After wrapping a server, add a separate local stdio entry for the security assistant. Example for clients using an `mcpServers` configuration (replace the executable path with the output of `command -v uvx`):
 
 ```json
 {
-  "event": "file_write",
-  "target": "/private/tmp/mcp-behave-test/hello.txt",
-  "current_tool": "write_file",
-  "request_id": 3,
-  "source": "interposition",
-  "evidence_tier": "observed"
+  "mcpServers": {
+    "mcp-behave-security": {
+      "command": "/absolute/path/to/uvx",
+      "args": ["mcp-behave@0.6.0", "serve"]
+    }
+  }
 }
 ```
 
-### 3. Enforce reviewed behavior
+Merge the entry into your existing configuration rather than replacing your servers. If your proxy uses an explicit `--state-dir`, give `serve` the same directory. Restart your client and generate some monitored activity, then ask:
 
-Generate a multi-server lockfile in an isolated test environment, review it, then enable inline policy enforcement:
+> What MCP server activity was recorded in the last 24 hours? Investigate the latest session and explain any coverage gaps.
 
-```bash
-uvx mcp-behave --lock --server-id my-server python -m my_mcp_server
-uvx mcp-behave wrap --server my-server --lockfile mcp-behave.lock.json \
-  --enforce -- python -m my_mcp_server
+The assistant can list recorded servers, summarize retained sessions, query event categories and surface reported telemetry gaps. It does not infer complete coverage, live server status or tool success from incomplete records. Detailed runtime fields are opt-in and may contain sensitive or adversarial content; keep the assistant local and trusted. Active audit execution is denied by default unless the operator explicitly authorizes it.
+
+## How it works
+
+```text
+AI client <──> mcp-behave wrap <──> MCP server
+                       │                │
+                       │       native runtime events
+                       ▼                │
+                  JSONL + SQLite <──────┘
+                       │
+                       ▼
+              MCP security assistant
 ```
 
-`--enforce` requires a valid matching lockfile entry. The default fail-closed policy blocks covered protocol violations and stops forwarding when required tracing coverage is detected to be unavailable or degraded. `--fail-mode fail-open` skips inline blocking; `--redact` separately enables response redaction. Native OS activity is observed, not universally blocked or undone.
-
-## Features
-
-| Capability | What it does |
+| Capability | Use it for |
 | --- | --- |
-| Active auditing | Schema-aware probes, optional declarative probe profiles, static lint and behavioral findings. |
-| Live monitoring | Stdio proxy with native file, network and process observation and tool-call attribution. |
-| Policy enforcement | Reviewed multi-server lockfiles, inline filtering, manifest re-verification and optional redaction. |
-| Behavioral regression | `init` / `check` detect drift against a separate single-server baseline. |
-| Configuration security | Scan MCP client configs for risky settings; install or remove wrappers. |
-| CI integration | JSON, SARIF and severity-based audit exit codes. |
+| `audit` | Probe a server and review observed behavior |
+| `wrap` | Monitor live local tool calls and runtime events |
+| `init` / `check` | Detect changes against a reviewed behavioral baseline |
+| `serve` | Investigate retained activity from an MCP client |
+| `--json` / `--sarif` | Integrate auditing into CI |
+| `--enforce` | Apply a reviewed multi-server lockfile to covered protocol actions |
 
-## What's new in v0.5.8
+## Validation and limitations
 
-- Improved macOS support for npm-based MCP servers with a Darwin npx launch adapter.
-- Hardened fail-closed request forwarding, final telemetry draining and PID tracking degradation handling.
-- Conservative attribution when telemetry is lost, with explicit shutdown uncertainty.
-- Improved nested-schema argument synthesis, fixture-assisted probe profiles and detection precision.
-- Frozen release artifacts with checksum-verified CI promotion and trusted publishing.
+The project-maintained v0.6.0 candidate evaluation reported:
 
-[Read the v0.5.8 release notes](https://github.com/navid72m/mcp-behave/releases/tag/v0.5.8).
+- 557 macOS source tests passed; 549 Linux source tests passed (8 skipped).
+- 40/40 selected real-server monitoring scenarios and 40/40 fail-open compatibility scenarios matched expected success/error status across MotherDuck, Excel, Qdrant, DBHub, MCP Memory Service and Desktop Commander.
+- JSON and SARIF output parsed for all six targets; retained telemetry storage checks matched across 22 recorded sessions (including two previous-version sessions).
 
-## CI and other commands
+These are selected compatibility and regression tests, not independent certification or exhaustive security verification. Strict fail-closed initialization halted on native telemetry backpressure for all six targets in the tested container setup, in both v0.5.8 and v0.6.0. Automated audit coverage for Memory Service was degraded by an unavailable embedding backend. Randomized temporary paths can trigger behavioral baseline differences.
 
-```bash
-uvx mcp-behave --json --fail-on high python -m my_mcp_server
-uvx mcp-behave --sarif python -m my_mcp_server > mcp-behave.sarif
-```
+Native tracing observes selected library calls on compatible macOS and Linux runtimes. Direct syscalls, static binaries, macOS SIP and hardened runtimes can limit coverage. Remote audits do not trace the remote host. A clean audit is not proof of safety. Native activity is observed, not universally blocked or undone; protocol enforcement and OS sandboxing are separate controls. Fail-open compatibility is not proof of inline blocking. Review coverage and policies before enabling enforcement.
 
-| Command | Purpose |
-| --- | --- |
-| `lint manifest.json` | Static checks without launching a server. |
-| `scan-configs` / `audit-configs` | Inspect client configuration / actively audit configured targets. |
-| `inspect` | Correlated audit timeline. |
-| `init` / `check` | Single-server behavioral baseline and regression check. |
-| `approve` | Review and approve a manifest change into the multi-server lockfile. |
-| `serve` | Expose auditing capabilities over MCP. |
-
-Run `uvx mcp-behave --help` or `uvx mcp-behave wrap --help` for options. The legacy `mcp-behave.lock` format is distinct from `mcp-behave.lock.json`.
-
-## Validation
-
-| v0.5.8 release validation | Result |
-| --- | --- |
-| macOS regression suite | 538 passed |
-| Linux regression suite (non-root ARM64 container, installed wheel) | 530 passed, 8 skipped |
-| Real-world wrap/enforce scenarios | Seven servers evaluated |
-| Filesystem acceptance | 30 successful runs (including initial cache population) |
-| Public installations | PyPI/uvx and npm smoke tests passed |
-
-Evaluated servers include MotherDuck, DBHub, Qdrant, Excel, MCP Memory Service, Desktop Commander and Filesystem. These are selected, project-maintained scenarios, not comprehensive coverage or security certification. Cold-cache launches may time out or degrade tracing; the v0.5.8 soak was short-duration lifecycle validation, not an endurance test.
-
-[Release notes](https://github.com/navid72m/mcp-behave/releases/tag/v0.5.8) · [Historical validation (v0.5.7)](VALIDATION.md) · [Benchmarks and historical endurance results](BENCHMARK.md) · [Integration examples](examples/integrations/README.md)
-
-## Security boundaries
-
-- Native interposition observes selected dynamic-library calls, not every syscall. Static binaries, direct syscalls, macOS SIP and hardened runtimes can limit coverage.
-- `wrap` supports local stdio; remote SSE/Streamable HTTP audits do not trace the remote host. npm package installation can occur outside runtime monitoring.
-- Tracing, protocol enforcement and OS sandboxing are different controls. `wrap --no-trace --enforce` is rejected in fail-closed mode; active tracing does not prove complete telemetry. Shutdown may report `telemetry_complete: false` even with zero reported drops.
-- A clean audit is not proof of safety. Review coverage, findings, lockfile changes and platform limitations before trusting a server.
+[Historical validation](VALIDATION.md) · [Benchmarks](BENCHMARK.md) · [Security policy](SECURITY.md)
 
 ## Documentation
 
 | Resource | Details |
 | --- | --- |
-| [Architecture](ARCHITECTURE.md) | Internal design and data flow |
-| [Detailed usage reference (v0.5.8)](https://github.com/navid72m/mcp-behave/blob/v0.5.8/README.md) | Full CLI examples, sandbox semantics, probe profiles and platform caveats |
-| [Detection matrix](docs/detection_matrix.md) | Rules and observation coverage |
-| [Security policy](SECURITY.md) | Threat boundaries and private vulnerability reporting |
+| [Architecture](ARCHITECTURE.md) | Runtime engine and data flow |
+| [CLI reference (v0.5.8)](https://github.com/navid72m/mcp-behave/blob/v0.5.8/README.md) | Advanced setup, sandbox semantics and probe profiles |
+| [Detection matrix](docs/detection_matrix.md) | Detection rules and coverage |
+| [Integration examples](examples/integrations/README.md) | Real-server fixtures and configurations |
 | [Technical whitepaper](docs/mcp_behave_technical_whitepaper.pdf) · [Research article](https://www.navidmirnouri.com/blog/auditing-mcp-servers-with-mcp-behave.html) | Background and experiments |
-| [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) | Changes and planned work |
+| [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) | Project changes and planned work |
 
-## Community
+## Help shape the project
 
-Questions, ideas and integration experiences are welcome in [GitHub Discussions](https://github.com/navid72m/mcp-behave/discussions). Report reproducible bugs in [Issues](https://github.com/navid72m/mcp-behave/issues); report sensitive vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+**Tried the demo? We'd like to hear from you.** Even if it didn't work, your feedback helps improve onboarding.
 
-To contribute, clone the repository, install with `python -m pip install -e ".[test]"`, and run `pytest -v`.
+- What operating system and MCP client are you using?
+- Did the demo work? Where did you get stuck?
+- Which server or security question would you like to investigate next?
+
+[Share your experience in GitHub Discussions](https://github.com/navid72m/mcp-behave/discussions) · [Report a reproducible bug](https://github.com/navid72m/mcp-behave/issues)
+
+Do not share private telemetry or credentials. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+Contributions are welcome. For development, install with `python -m pip install -e ".[test]"` and run `pytest -v`.
 
 MIT — [License](LICENSE).
 
