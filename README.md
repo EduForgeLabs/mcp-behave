@@ -8,6 +8,7 @@
 
 Open-source runtime security auditing and monitoring for MCP servers. Detect unexpected file access, network connections, process activity and behavioral changes, and investigate recorded activity from your AI assistant.
 
+[![Version: 0.7.0](https://img.shields.io/badge/version-0.7.0-blue.svg)](https://pypi.org/project/mcp-behave/0.7.0/)
 [![CI](https://github.com/navid72m/mcp-behave/actions/workflows/ci.yml/badge.svg)](https://github.com/navid72m/mcp-behave/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/mcp-behave.svg)](https://pypi.org/project/mcp-behave/)
 [![npm](https://img.shields.io/npm/v/mcp-behave.svg)](https://www.npmjs.com/package/mcp-behave)
