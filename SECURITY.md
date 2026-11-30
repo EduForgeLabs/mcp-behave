@@ -51,7 +51,7 @@ By default, `mcp-behave` runs target servers on the host with **canary `$HOME` r
 
 When exposing `mcp-behave` as an MCP server to AI agents or clients (Claude Desktop, Cursor, Glama):
 
-- **Command Allowlisting:** The `audit_server` and `inspect_manifest` tools enforce command allowlists (`allowed_commands` in `.mcpbehaverc.json` or `MCP_BEHAVE_ALLOWED_COMMANDS`).
+- **Command Allowlisting:** The `audit_server` and `inspect_manifest` tools enforce command allowlists (`MCP_BEHAVE_ALLOWED_COMMANDS` in the operator-controlled MCP launch environment). Project-local configuration files do not authorize command execution in serve mode.
 - **Execution Gate:** Arbitrary shell command execution over JSON-RPC is blocked by default. To override in controlled environments, `--allow-all-exec` must be explicitly passed at startup.
 
 ### 3. Tracing Fidelity & Boundaries
