@@ -131,6 +131,8 @@ Also available via [PyPI](https://pypi.org/project/mcp-behave/) and the [npm lau
 
 ## Feedback & contributions
 
+**Find mcp-behave useful? [Give it a ⭐ on GitHub](https://github.com/navid72m/mcp-behave/stargazers).** Your support helps more developers discover the project and encourages continued development.
+
 Tried the wizard or demo? Tell us which MCP client and OS you use, what worked and where you got stuck.
 
 [GitHub Discussions](https://github.com/navid72m/mcp-behave/discussions) · [Report an issue](https://github.com/navid72m/mcp-behave/issues)
